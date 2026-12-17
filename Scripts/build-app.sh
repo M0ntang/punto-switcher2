@@ -9,7 +9,7 @@ if [[ -n "$feed_url" || -n "$public_key" ]]; then
         exit 1
     fi
 fi
-version="${PUNTO_VERSION:-2.0.13}"
+version="${PUNTO_VERSION:-2.0.14}"
 analytics_token="${PUNTO_POSTHOG_PROJECT_TOKEN:-}"
 if [[ -n "$analytics_token" && ! "$analytics_token" =~ ^phc_[A-Za-z0-9_-]+$ ]]; then
     echo 'PUNTO_POSTHOG_PROJECT_TOKEN must be a PostHog project capture token.' >&2
@@ -19,6 +19,10 @@ build_number="${PUNTO_BUILD_NUMBER:-$(date -u +%Y%m%d%H%M%S)}"
 if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || ! "$build_number" =~ ^[0-9]+$ ]]; then
     echo 'Expected PUNTO_VERSION as major.minor.patch and PUNTO_BUILD_NUMBER as an integer.' >&2
     exit 1
+fi
+
+if [[ -z "${SDKROOT:-}" ]] && [[ "$(xcode-select -p 2>/dev/null || true)" == "/Library/Developer/CommandLineTools" ]] && [[ ! -e "/Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib" ]] && [[ -d "/Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk" ]]; then
+    export SDKROOT="/Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk"
 fi
 
 swift build -c release

@@ -8,8 +8,27 @@ final class Layouts {
     }
     static var all: [TISInputSource] { (TISCreateInputSourceList([kTISPropertyInputSourceType!: kTISTypeKeyboardLayout!] as CFDictionary, false).takeRetainedValue() as NSArray).compactMap { $0 as! TISInputSource? } }
     static var currentID: String { property(TISCopyCurrentKeyboardInputSource().takeRetainedValue(), kTISPropertyInputSourceID) ?? "" }
+    static var isSystemCapsLockSwitchEnabled: Bool {
+        guard let num = CFPreferencesCopyAppValue("TISRomanSwitchState" as CFString, kCFPreferencesAnyApplication) as? NSNumber else {
+            return false
+        }
+        return num.intValue != 0
+    }
+    private static var sourceCache: [String: TISInputSource] = [:]
+    static func invalidateCache() {
+        sourceCache.removeAll()
+        keyMaps.removeAll()
+    }
+    static func source(forID id: String) -> TISInputSource? {
+        if let cached = sourceCache[id] { return cached }
+        if let found = all.first(where: { property($0, kTISPropertyInputSourceID) == id }) {
+            sourceCache[id] = found
+            return found
+        }
+        return nil
+    }
     static func select(_ id: String) -> Bool {
-        guard let source = all.first(where: { property($0,kTISPropertyInputSourceID) == id }) else { return false }
+        guard let source = source(forID: id) else { return false }
         return TISSelectInputSource(source) == noErr
     }
     static func translate(_ key: UInt16, flags: CGEventFlags, source: TISInputSource) -> String {
@@ -46,6 +65,10 @@ final class Layouts {
     }
     static func text(_ key: UInt16, flags: CGEventFlags) -> String {
         translate(key, flags: flags, source: TISCopyCurrentKeyboardLayoutInputSource().takeRetainedValue())
+    }
+    static func text(_ key: UInt16, flags: CGEventFlags, sourceID: String) -> String {
+        guard let source = source(forID: sourceID) else { return "" }
+        return translate(key, flags: flags, source: source)
     }
     static func keyName(_ key: UInt16) -> String {
         let source = all.first { property($0,kTISPropertyInputSourceID) == "com.apple.keylayout.ABC" } ?? TISCopyCurrentKeyboardLayoutInputSource().takeRetainedValue()

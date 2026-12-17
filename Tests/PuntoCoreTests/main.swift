@@ -191,6 +191,164 @@ final class CoreTests {
         XCTAssertTrue(rules.shouldConvert("ghbd",completed:false,userRules:[]))
         XCTAssertFalse(rules.shouldConvert("a",completed:true,userRules:[]))
     }
+
+    func testCapsLockStateMachine() {
+        let en = "com.apple.keylayout.ABC"
+        let ru = "com.apple.keylayout.Russian"
+        let allOn = CapsLockConfig(tapSwitch: true, holdSwitch: true, doubleTapConvert: true)
+
+        // 1. Short tap switches EN -> RU and does not revert on quick release (< 200ms)
+        var sm = CapsLockStateMachine()
+        var act = sm.onCapsDown(nowMs: 1000, isShift: false, isCtrl: false, isOpt: false, isCmd: false, currentLayout: en, alternateLayout: ru, config: allOn)
+        XCTAssertTrue(act.suppressKey)
+        XCTAssertEqual(act.switchToLayout, ru)
+        XCTAssertFalse(act.silentSwitch)
+        XCTAssertFalse(act.triggerDoubleTap)
+        XCTAssertEqual(sm.activeHoldTargetLayout, ru)
+        act = sm.onCapsUp(nowMs: 1080, config: allOn)
+        XCTAssertTrue(act.suppressKey)
+        XCTAssertNil(act.switchToLayout)
+        XCTAssertNil(sm.activeHoldTargetLayout)
+
+        // 2. Hold >= 200ms without typing reverts RU -> EN silently and resets buffer
+        sm = CapsLockStateMachine()
+        _ = sm.onCapsDown(nowMs: 2000, isShift: false, isCtrl: false, isOpt: false, isCmd: false, currentLayout: en, alternateLayout: ru, config: allOn)
+        act = sm.onCapsUp(nowMs: 2250, config: allOn)
+        XCTAssertTrue(act.suppressKey)
+        XCTAssertEqual(act.switchToLayout, en)
+        XCTAssertTrue(act.silentSwitch)
+        XCTAssertTrue(act.resetBuffer)
+
+        // 3. Fast hold (< 200ms) + typing another key resets buffer once, skips auto-convert, and reverts on up
+        sm = CapsLockStateMachine()
+        _ = sm.onCapsDown(nowMs: 3000, isShift: false, isCtrl: false, isOpt: false, isCmd: false, currentLayout: en, alternateLayout: ru, config: allOn)
+        let k1 = sm.onOtherKeyDown(config: allOn)
+        XCTAssertTrue(k1.skipAutoConvert)
+        XCTAssertTrue(k1.resetBuffer)
+        let k2 = sm.onOtherKeyDown(config: allOn)
+        XCTAssertTrue(k2.skipAutoConvert)
+        XCTAssertFalse(k2.resetBuffer)
+        act = sm.onCapsUp(nowMs: 3120, config: allOn)
+        XCTAssertEqual(act.switchToLayout, en)
+        XCTAssertTrue(act.silentSwitch)
+        XCTAssertTrue(act.resetBuffer)
+
+        // 4. Shift held before Caps Lock down -> reverts on release and does not arm double-tap
+        sm = CapsLockStateMachine()
+        _ = sm.onCapsDown(nowMs: 4000, isShift: true, isCtrl: false, isOpt: false, isCmd: false, currentLayout: en, alternateLayout: ru, config: allOn)
+        act = sm.onCapsUp(nowMs: 4060, config: allOn)
+        XCTAssertEqual(act.switchToLayout, en)
+        XCTAssertTrue(act.silentSwitch)
+        act = sm.onCapsDown(nowMs: 4120, isShift: false, isCtrl: false, isOpt: false, isCmd: false, currentLayout: en, alternateLayout: ru, config: allOn)
+        XCTAssertFalse(act.triggerDoubleTap)
+        XCTAssertEqual(act.switchToLayout, ru)
+
+        // 5. Caps Lock down -> Shift down -> reverts on release and does not arm double-tap
+        sm = CapsLockStateMachine()
+        _ = sm.onCapsDown(nowMs: 5000, isShift: false, isCtrl: false, isOpt: false, isCmd: false, currentLayout: en, alternateLayout: ru, config: allOn)
+        sm.onShiftDownWhileHeld()
+        act = sm.onCapsUp(nowMs: 5070, config: allOn)
+        XCTAssertEqual(act.switchToLayout, en)
+        act = sm.onCapsDown(nowMs: 5150, isShift: false, isCtrl: false, isOpt: false, isCmd: false, currentLayout: en, alternateLayout: ru, config: allOn)
+        XCTAssertFalse(act.triggerDoubleTap)
+
+        // 6. Double-tap Caps Lock within 30...450ms triggers doubleTap with revert layout; 3rd quick tap does not re-trigger
+        sm = CapsLockStateMachine()
+        act = sm.onCapsDown(nowMs: 6000, isShift: false, isCtrl: false, isOpt: false, isCmd: false, currentLayout: en, alternateLayout: ru, config: allOn)
+        XCTAssertEqual(act.switchToLayout, ru)
+        _ = sm.onCapsUp(nowMs: 6060, config: allOn)
+        act = sm.onCapsDown(nowMs: 6180, isShift: false, isCtrl: false, isOpt: false, isCmd: false, currentLayout: ru, alternateLayout: en, config: allOn)
+        XCTAssertTrue(act.suppressKey)
+        XCTAssertTrue(act.triggerDoubleTap)
+        XCTAssertEqual(act.doubleTapRevertLayout, en)
+        act = sm.onCapsUp(nowMs: 6220, config: allOn)
+        XCTAssertNil(act.switchToLayout)
+        act = sm.onCapsDown(nowMs: 6320, isShift: false, isCtrl: false, isOpt: false, isCmd: false, currentLayout: ru, alternateLayout: en, config: allOn)
+        XCTAssertFalse(act.triggerDoubleTap)
+        XCTAssertEqual(act.switchToLayout, en)
+
+        // 7. Typing a regular key between two quick Caps Lock taps cancels pending double-tap
+        sm = CapsLockStateMachine()
+        _ = sm.onCapsDown(nowMs: 7000, isShift: false, isCtrl: false, isOpt: false, isCmd: false, currentLayout: en, alternateLayout: ru, config: allOn)
+        _ = sm.onCapsUp(nowMs: 7050, config: allOn)
+        let between = sm.onOtherKeyDown(config: allOn)
+        XCTAssertFalse(between.skipAutoConvert)
+        act = sm.onCapsDown(nowMs: 7150, isShift: false, isCtrl: false, isOpt: false, isCmd: false, currentLayout: ru, alternateLayout: en, config: allOn)
+        XCTAssertFalse(act.triggerDoubleTap)
+        XCTAssertEqual(act.switchToLayout, en)
+
+        // 8. tapSwitch=false, holdSwitch=true, doubleTapConvert=true: quick tap reverts EN, yet double-tap still triggers
+        let holdAndDouble = CapsLockConfig(tapSwitch: false, holdSwitch: true, doubleTapConvert: true)
+        sm = CapsLockStateMachine()
+        act = sm.onCapsDown(nowMs: 8000, isShift: false, isCtrl: false, isOpt: false, isCmd: false, currentLayout: en, alternateLayout: ru, config: holdAndDouble)
+        XCTAssertEqual(act.switchToLayout, ru)
+        XCTAssertTrue(act.silentSwitch)
+        act = sm.onCapsUp(nowMs: 8050, config: holdAndDouble)
+        XCTAssertEqual(act.switchToLayout, en)
+        XCTAssertTrue(act.silentSwitch)
+        XCTAssertFalse(act.resetBuffer)
+        act = sm.onCapsDown(nowMs: 8160, isShift: false, isCtrl: false, isOpt: false, isCmd: false, currentLayout: en, alternateLayout: ru, config: holdAndDouble)
+        XCTAssertTrue(act.triggerDoubleTap)
+        XCTAssertNil(act.doubleTapRevertLayout)
+
+        // 9. tapSwitch=false, holdSwitch=false, doubleTapConvert=true: single tap does not switch, double-tap triggers
+        let doubleOnly = CapsLockConfig(tapSwitch: false, holdSwitch: false, doubleTapConvert: true)
+        sm = CapsLockStateMachine()
+        act = sm.onCapsDown(nowMs: 9000, isShift: false, isCtrl: false, isOpt: false, isCmd: false, currentLayout: en, alternateLayout: ru, config: doubleOnly)
+        XCTAssertTrue(act.suppressKey)
+        XCTAssertNil(act.switchToLayout)
+        XCTAssertFalse(act.triggerDoubleTap)
+        _ = sm.onCapsUp(nowMs: 9050, config: doubleOnly)
+        act = sm.onCapsDown(nowMs: 9160, isShift: false, isCtrl: false, isOpt: false, isCmd: false, currentLayout: en, alternateLayout: ru, config: doubleOnly)
+        XCTAssertTrue(act.triggerDoubleTap)
+        XCTAssertNil(act.doubleTapRevertLayout)
+
+        // 10. tapSwitch=true, holdSwitch=false: long hold does not revert on release
+        let tapOnly = CapsLockConfig(tapSwitch: true, holdSwitch: false, doubleTapConvert: false)
+        sm = CapsLockStateMachine()
+        act = sm.onCapsDown(nowMs: 10000, isShift: false, isCtrl: false, isOpt: false, isCmd: false, currentLayout: en, alternateLayout: ru, config: tapOnly)
+        XCTAssertEqual(act.switchToLayout, ru)
+        act = sm.onCapsUp(nowMs: 10400, config: tapOnly)
+        XCTAssertNil(act.switchToLayout)
+
+        // 11. Cmd + Caps Lock and Opt + Caps Lock toggle native CAPS LOCK once without switching layout or arming double-tap
+        sm = CapsLockStateMachine()
+        act = sm.onCapsDown(nowMs: 11000, isShift: false, isCtrl: false, isOpt: false, isCmd: true, currentLayout: en, alternateLayout: ru, config: allOn)
+        XCTAssertTrue(act.suppressKey)
+        XCTAssertTrue(act.toggleNativeCapsLock)
+        XCTAssertTrue(act.resetBuffer)
+        XCTAssertNil(act.switchToLayout)
+        // Auto-repeat with Cmd held
+        act = sm.onCapsDown(nowMs: 11080, isShift: false, isCtrl: false, isOpt: false, isCmd: true, currentLayout: en, alternateLayout: ru, config: allOn)
+        XCTAssertTrue(act.suppressKey)
+        XCTAssertFalse(act.toggleNativeCapsLock)
+        _ = sm.onCapsUp(nowMs: 11120, config: allOn)
+        // Opt + Caps Lock
+        act = sm.onCapsDown(nowMs: 11200, isShift: false, isCtrl: false, isOpt: true, isCmd: false, currentLayout: en, alternateLayout: ru, config: allOn)
+        XCTAssertTrue(act.toggleNativeCapsLock)
+        _ = sm.onCapsUp(nowMs: 11240, config: allOn)
+
+        // 12. Ctrl + Caps Lock suppresses key without side effects
+        sm = CapsLockStateMachine()
+        act = sm.onCapsDown(nowMs: 12000, isShift: false, isCtrl: true, isOpt: false, isCmd: false, currentLayout: en, alternateLayout: ru, config: allOn)
+        XCTAssertTrue(act.suppressKey)
+        XCTAssertFalse(act.toggleNativeCapsLock)
+        XCTAssertNil(act.switchToLayout)
+
+        // 13. Auto-repeat onCapsDown while pressed suppresses without re-switching or double-tap
+        sm = CapsLockStateMachine()
+        _ = sm.onCapsDown(nowMs: 13000, isShift: false, isCtrl: false, isOpt: false, isCmd: false, currentLayout: en, alternateLayout: ru, config: allOn)
+        act = sm.onCapsDown(nowMs: 13090, isShift: false, isCtrl: false, isOpt: false, isCmd: false, currentLayout: ru, alternateLayout: en, config: allOn)
+        XCTAssertTrue(act.suppressKey)
+        XCTAssertNil(act.switchToLayout)
+        XCTAssertFalse(act.triggerDoubleTap)
+
+        // 14. reset() while held returns origin layout and clears all state
+        XCTAssertEqual(sm.reset(), en)
+        XCTAssertFalse(sm.isPressed)
+        XCTAssertNil(sm.activeHoldTargetLayout)
+        XCTAssertNil(sm.reset())
+    }
 }
 
 var checks = 0
@@ -214,6 +372,7 @@ tests.testRuleConditionsAndRegexValidation()
 tests.testOriginalRuleFlags()
 tests.testUserRulesDuringPartialTyping()
 tests.testRuleOrderAndUserOverride()
+tests.testCapsLockStateMachine()
 print("PASS: \(checks) assertions")
 let root = URL(fileURLWithPath:FileManager.default.currentDirectoryPath)
 if let dictionary = try? String(contentsOf:root.appendingPathComponent("Resources/ps.dat.txt"),encoding:.utf8), let triggers = try? String(contentsOf:root.appendingPathComponent("Resources/triggers.dat.txt"),encoding:.utf8) {

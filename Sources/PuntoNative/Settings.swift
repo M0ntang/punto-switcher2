@@ -33,6 +33,12 @@ struct Preferences: Codable {
     var rules: [UserRule] = []
     var shortcuts: [Shortcut] = [Shortcut(), Shortcut(modifiers: Shortcut.command | Shortcut.option | Shortcut.shift), Shortcut(key: 6, modifiers: Shortcut.command | Shortcut.shift), Shortcut(), Self.lunaShortcut, Self.lunaReviewShortcut]
     var sounds: Set<String> = ["ru", "en", "selection", "auto", "undo", "misprint"]
+    var capsLockSwitch = true
+    var capsHoldSwitch = true
+    var doubleCapsConvert = true
+    var capsLockConfig: CapsLockConfig {
+        CapsLockConfig(tapSwitch: capsLockSwitch, holdSwitch: capsHoldSwitch, doubleTapConvert: doubleCapsConvert)
+    }
 }
 
 final class Settings: ObservableObject {
@@ -64,6 +70,9 @@ final class Settings: ObservableObject {
             if object["learningCounts"] == nil { object["learningCounts"] = [String:Int]() }
             if object["checkUpdates"] == nil { object["checkUpdates"] = true }
             if object["noRepeatCorrection"] == nil { object["noRepeatCorrection"] = false }
+            if object["capsLockSwitch"] == nil { object["capsLockSwitch"] = true }
+            if object["capsHoldSwitch"] == nil { object["capsHoldSwitch"] = true }
+            if object["doubleCapsConvert"] == nil { object["doubleCapsConvert"] = true }
             if let migrated = try? JSONSerialization.data(withJSONObject:object), var p = try? JSONDecoder().decode(Preferences.self,from:migrated) {
                 if p.shortcuts.count == 4 { p.shortcuts.append(Preferences.lunaShortcut) }
                 if p.shortcuts.count == 5 { p.shortcuts.append(p.shortcuts.contains(Preferences.lunaReviewShortcut) ? Shortcut() : Preferences.lunaReviewShortcut) }

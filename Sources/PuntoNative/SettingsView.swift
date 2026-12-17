@@ -22,6 +22,7 @@ struct SettingsView: View {
     @State private var period = TodayView.Period.day
     @State private var editing: UserRule?
     @State private var login = SMAppService.mainApp.status == .enabled
+    @State private var systemCapsSwitchEnabled = Layouts.isSystemCapsLockSwitchEnabled
     private let panes = [("Сегодня","chart.bar.xaxis"),("Основные","keyboard"),("Шорткаты","command"),("Правила","text.badge.checkmark"),("Профили","app.badge"),("Звуки","speaker.wave.2"),("Luna","sparkles"),("О программе","info.circle")]
     var body: some View {
         NavigationSplitView {
@@ -258,6 +259,52 @@ struct SettingsView: View {
     var shortcuts: some View {
         Form {
             Section {
+                Toggle(isOn: $settings.value.capsLockSwitch) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Переключать раскладку нажатием Caps Lock")
+                        Text("Короткое нажатие Caps Lock переключает раскладку.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Toggle(isOn: $settings.value.capsHoldSwitch) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Временно переключать раскладку при удержании Caps Lock")
+                        Text("Пока Caps Lock зажат, активна другая раскладка; при отпускании возвращается предыдущая.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Toggle(isOn: $settings.value.doubleCapsConvert) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Исправлять слово по двойному нажатию Caps Lock")
+                        Text("Быстрое двойное нажатие переводит последнее слово или выделенный текст, либо отменяет автоисправление.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if settings.value.capsLockConfig.anyEnabled && systemCapsSwitchEnabled {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label("В macOS включено системное переключение языка клавишей Caps Lock", systemImage: "exclamationmark.triangle.fill")
+                            .font(.callout.weight(.medium))
+                            .foregroundStyle(.orange)
+                        Text("Чтобы удержание и двойное нажатие Caps Lock работали без конфликтов, отключите «Использовать Caps Lock для переключения источников ввода» в настройках клавиатуры.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Button("Настройки клавиатуры") {
+                            if let url = URL(string: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension") {
+                                NSWorkspace.shared.open(url)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+            } header: {
+                Text("Caps Lock")
+            } footer: {
+                Text("Системный CAPS LOCK доступен по ⌘ + Caps Lock или ⌥ + Caps Lock.")
+            }
+            Section {
                 ForEach(Array(["Включить / выключить автопереключение","Исправить слово или выделение / отменить исправление","Сменить регистр выделенного текста","Сменить раскладку","Luna: исправить сразу","Luna: проверить перед заменой"].enumerated()),id:\.offset) { i,name in
                     VStack(alignment:.leading,spacing:12) {
                         Text(name)
@@ -270,8 +317,17 @@ struct SettingsView: View {
                     }.padding(.vertical,6)
                 }
             } footer: { Text("Для ⌘⌥⇧ нажмите все три клавиши и отпустите. Escape отменяет запись. Сочетание с буквенной клавишей срабатывает при её нажатии.") }
-            Button("По умолчанию") { settings.value.shortcuts = [Shortcut(),Shortcut(modifiers:Shortcut.option),Shortcut(key:6,modifiers:Shortcut.control | Shortcut.option),Shortcut(),Preferences.lunaShortcut,Preferences.lunaReviewShortcut] }
+            Button("По умолчанию") {
+                settings.value.capsLockSwitch = true
+                settings.value.capsHoldSwitch = true
+                settings.value.doubleCapsConvert = true
+                settings.value.shortcuts = [Shortcut(),Shortcut(modifiers:Shortcut.option),Shortcut(key:6,modifiers:Shortcut.control | Shortcut.option),Shortcut(),Preferences.lunaShortcut,Preferences.lunaReviewShortcut]
+            }
         }.formStyle(.grouped)
+        .onAppear { systemCapsSwitchEnabled = Layouts.isSystemCapsLockSwitchEnabled }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            systemCapsSwitchEnabled = Layouts.isSystemCapsLockSwitchEnabled
+        }
     }
     var rules: some View {
         VStack(spacing:0) {

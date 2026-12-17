@@ -1,5 +1,6 @@
 import AppKit
 import Carbon
+import Combine
 import OSLog
 import PuntoCore
 
@@ -69,8 +70,14 @@ final class KeyboardEngine {
     var lastApp = ""
     var workspaceObserver: NSObjectProtocol?
     var inputSourceObserver: NSObjectProtocol?
+    var enabledSourcesObserver: NSObjectProtocol?
     var lastInputSource = ""
     var silentSourceChange: String?
+    var capsState = CapsLockStateMachine()
+    private let capsRemapper: any CapsLockRemapping
+    private let monotonicMs: () -> UInt64
+    private var capsInitiatedSource: String?
+    private var settingsCancellable: AnyCancellable?
     var maintenance: Timer?
     var diagnosticTimer: Timer?
     var lastTag: Int64 = 0
@@ -87,6 +94,8 @@ final class KeyboardEngine {
     init(settings: Settings, resources: URL? = Bundle.main.resourceURL,
          currentModifierFlags: @escaping () -> CGEventFlags = { CGEventSource.flagsState(.combinedSessionState) },
          access: TextAccess = TextAccess(), replayWait: DispatchTimeInterval = .milliseconds(250),
+         capsRemapper: any CapsLockRemapping = CapsLockRemapper.shared,
+         monotonicMs: @escaping () -> UInt64 = { DispatchTime.now().uptimeNanoseconds / 1_000_000 },
          captureReplayDestination: @escaping () -> (() -> Bool) = {
              let focus = Focus.current()
              return { focus?.stillFocused() == true }
@@ -95,6 +104,8 @@ final class KeyboardEngine {
         self.currentModifierFlags = currentModifierFlags
         self.access = access
         self.replayWait = replayWait
+        self.capsRemapper = capsRemapper
+        self.monotonicMs = monotonicMs
         self.captureReplayDestination = captureReplayDestination
         let root = resources ?? URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("Resources")
         endings = .init(resources: root)
@@ -102,7 +113,11 @@ final class KeyboardEngine {
         lastApp = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
         lastInputSource = Layouts.currentID
         inputSourceObserver = DistributedNotificationCenter.default().addObserver(forName: Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String), object:nil, queue:.main) { [weak self] _ in self?.inputSourceChanged() }
+        enabledSourcesObserver = DistributedNotificationCenter.default().addObserver(forName: Notification.Name(kTISNotifyEnabledKeyboardInputSourcesChanged as String), object:nil, queue:.main) { _ in Layouts.invalidateCache() }
         workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] _ in self?.appChanged() }
+        settingsCancellable = settings.$value.map(\.capsLockConfig).removeDuplicates().sink { [weak self] config in
+            self?.syncCapsRemap(config: config)
+        }
     }
     func start() {
         guard tap == nil else { return }
@@ -141,6 +156,7 @@ final class KeyboardEngine {
         waitingForModifierRelease = currentModifierFlags().rawValue & Shortcut.mask != 0
         settings.keyboardBlocker = nil
         settings.running = true; settings.message = "Готов к работе"; onStatus?()
+        syncCapsRemap()
         if CommandLine.arguments.contains("--diagnostics") {
             diagnosticTimer = Timer.scheduledTimer(withTimeInterval:0.1,repeats:true) { [weak self] _ in
                 guard let self else { return }
@@ -177,10 +193,23 @@ final class KeyboardEngine {
         lastManualRule = nil
         diagnosticTimer?.invalidate(); diagnosticTimer = nil
         maintenance?.invalidate(); maintenance = nil
+        if let revert = capsState.reset() {
+            switchToLayout(revert, silent: true, fromCaps: false)
+        }
+        capsInitiatedSource = nil
+        capsRemapper.setRemapEnabled(false)
         if let tapSource { CFRunLoopRemoveSource(CFRunLoopGetMain(),tapSource,.commonModes) }
         if let tap { CFMachPortInvalidate(tap) }
         tap = nil; tapSource = nil; resetAfterTapGap(); settings.running = false
         releaseDeferredInput()
+    }
+    func syncCapsRemap(config: CapsLockConfig? = nil) {
+        let activeConfig = config ?? settings.value.capsLockConfig
+        let shouldEnable = (tap != nil) && activeConfig.anyEnabled
+        capsRemapper.setRemapEnabled(shouldEnable)
+        if !shouldEnable, let revert = capsState.reset() {
+            switchToLayout(revert, silent: true, fromCaps: false)
+        }
     }
     func reset() { generation &+= 1; justConverted = false; buffer.reset(); undo = nil; owner = nil; ownerPID = 0; ownerSource = "" }
     private func resetKeyboardState() {
@@ -204,12 +233,18 @@ final class KeyboardEngine {
         access.finish()
     }
     private func recoverTap() {
+        if let revert = capsState.reset() {
+            switchToLayout(revert, silent: true, fromCaps: false)
+        }
+        capsInitiatedSource = nil
         resetAfterTapGap()
         if let tap { CGEvent.tapEnable(tap:tap,enable:true) }
+        syncCapsRemap()
         DispatchQueue.main.async { [weak self] in self?.drainInput() }
     }
     func appChanged() {
         feedback.hide(); pendingFeedback = nil
+        capsState.cancelPendingDoubleTap()
         if !deferredEvents.isEmpty, replayDestinationMatches?() == false {
             clearPendingReplay()
             discardDeferredInput()
@@ -228,15 +263,19 @@ final class KeyboardEngine {
         let id = Layouts.currentID
         guard id != lastInputSource else { return }
         lastInputSource = id
+        let fromCaps = (capsInitiatedSource == id)
+        capsInitiatedSource = nil
         guard !excluded(manual:true) else { silentSourceChange = nil; return }
-        if settings.value.rememberLayout, let app = NSWorkspace.shared.frontmostApplication?.bundleIdentifier { appLayouts[app] = id }
+        if settings.value.rememberLayout, capsState.activeHoldTargetLayout == nil, let app = NSWorkspace.shared.frontmostApplication?.bundleIdentifier {
+            appLayouts[app] = id
+        }
         let silent = silentSourceChange == id
         silentSourceChange = nil
         if !silent {
             if id == settings.value.russian { sound("ru") }
             else if id == settings.value.english { sound("en") }
         }
-        if !busy && !ownerSource.isEmpty && ownerSource != id { reset() }
+        if !busy && !fromCaps && !ownerSource.isEmpty && ownerSource != id { reset() }
     }
     func sound(_ event: String) {
         guard settings.value.sound, settings.value.sounds.contains(event) else { return }
@@ -247,8 +286,23 @@ final class KeyboardEngine {
     }
     func switchLayout(silent: Bool = false) {
         let target = Layouts.currentID == settings.value.english ? settings.value.russian : settings.value.english
+        switchToLayout(target, silent: silent, fromCaps: false)
+    }
+    private func switchToLayout(_ target: String, silent: Bool, fromCaps: Bool) {
         if silent { silentSourceChange = target }
-        if !Layouts.select(target) { silentSourceChange = nil; settings.message = "Выбранная раскладка недоступна" }
+        if fromCaps { capsInitiatedSource = target }
+        if !Layouts.select(target) {
+            silentSourceChange = nil
+            capsInitiatedSource = nil
+            settings.message = "Выбранная раскладка недоступна"
+        }
+    }
+    private func layoutMatching(_ text: String) -> String {
+        let hasRussian = text.unicodeScalars.contains { (0x0400...0x04FF).contains($0.value) }
+        let hasLatin = text.unicodeScalars.contains { ("A"..."Z").contains($0) || ("a"..."z").contains($0) }
+        if hasRussian && !hasLatin { return settings.value.russian }
+        if hasLatin && !hasRussian { return settings.value.english }
+        return Layouts.currentID == settings.value.english ? settings.value.russian : settings.value.english
     }
     func beginInputOperation() -> UInt64? {
         guard !busy else { return nil }
@@ -470,6 +524,54 @@ final class KeyboardEngine {
             ignoreModifierGesture = true
             waitingForModifierRelease = event.flags.rawValue & Shortcut.mask != 0
         }
+        if (type == .keyDown || type == .keyUp),
+           UInt16(event.getIntegerValueField(.keyboardEventKeycode)) == UInt16(kVK_F18),
+           settings.value.capsLockConfig.anyEnabled {
+            if settings.recording != nil { return nil }
+            let cfg = settings.value.capsLockConfig
+            if type == .keyDown {
+                if busy { return nil }
+                let isShift = event.flags.contains(.maskShift)
+                let isCtrl = event.flags.contains(.maskControl)
+                let isOpt = event.flags.contains(.maskAlternate)
+                let isCmd = event.flags.contains(.maskCommand)
+                let current = Layouts.currentID
+                let alternate = (current == settings.value.english) ? settings.value.russian : settings.value.english
+                let act = capsState.onCapsDown(
+                    nowMs: monotonicMs(),
+                    isShift: isShift,
+                    isCtrl: isCtrl,
+                    isOpt: isOpt,
+                    isCmd: isCmd,
+                    currentLayout: current,
+                    alternateLayout: alternate,
+                    config: cfg
+                )
+                chord.reset()
+                if act.resetBuffer { reset() }
+                if act.toggleNativeCapsLock {
+                    DispatchQueue.global(qos: .userInteractive).async { [capsRemapper] in
+                        capsRemapper.toggleHardwareCapsLock()
+                    }
+                } else if act.triggerDoubleTap {
+                    if !excluded(manual: true) && !IsSecureEventInputEnabled() {
+                        triggerDoubleCapsConversion(revertLayoutIfUnconverted: act.doubleTapRevertLayout)
+                    } else if let revert = act.doubleTapRevertLayout {
+                        switchToLayout(revert, silent: true, fromCaps: true)
+                    }
+                } else if let target = act.switchToLayout {
+                    switchToLayout(target, silent: act.silentSwitch, fromCaps: true)
+                }
+                return act.suppressKey ? nil : event
+            } else {
+                let act = capsState.onCapsUp(nowMs: monotonicMs(), config: cfg)
+                if !busy, act.resetBuffer { reset() }
+                if let target = act.switchToLayout {
+                    switchToLayout(target, silent: act.silentSwitch, fromCaps: true)
+                }
+                return act.suppressKey ? nil : event
+            }
+        }
         if busy || (!replayed && (pendingReplay != nil || !deferredEvents.isEmpty)) {
             if let copy = event.copy() {
                 let entry = (copy, ignoreModifierGesture)
@@ -479,6 +581,7 @@ final class KeyboardEngine {
             }
         }
         if [.leftMouseDown,.rightMouseDown,.otherMouseDown,.scrollWheel].contains(type) {
+            capsState.cancelPendingDoubleTap()
             if !buffer.text.isEmpty { diagnose(.buffer, "pointerReset", word: buffer.text) }
             reset(); chord.reset(); return event
         }
@@ -507,10 +610,33 @@ final class KeyboardEngine {
             reset(); chord.reset(); return event
         }
         if type == .flagsChanged {
+            if capsState.isPressed {
+                if (key == UInt16(kVK_Shift) || key == UInt16(kVK_RightShift)) && event.flags.contains(.maskShift) {
+                    capsState.onShiftDownWhileHeld()
+                }
+                return event
+            }
             if let combo = chord.changed(flags), let index = settings.value.shortcuts.firstIndex(where: { $0.key == nil && $0.modifiers == combo && $0.enabled }) { command(index) }
             return event
         }
         guard type == .keyDown else { return event }
+        let capsAct = capsState.onOtherKeyDown(config: settings.value.capsLockConfig)
+        if capsAct.resetBuffer { reset() }
+        if capsAct.skipAutoConvert {
+            if let holdTarget = capsState.activeHoldTargetLayout,
+               !event.flags.contains(.maskCommand),
+               !event.flags.contains(.maskControl),
+               !event.flags.contains(.maskAlternate) {
+                let translated = Layouts.text(key, flags: event.flags, sourceID: holdTarget)
+                if !translated.isEmpty,
+                   !translated.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) {
+                    let units = Array(translated.utf16)
+                    event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+                }
+            }
+            chord.keyPressed()
+            return event
+        }
         chord.keyPressed()
         if let index = settings.value.shortcuts.firstIndex(where: { $0.key == key && $0.modifiers == flags && $0.enabled }) {
             suppressedKeys.insert(key)
@@ -754,43 +880,79 @@ final class KeyboardEngine {
             }
         }
     }
-    func manualConversion(changeCase: Bool) {
+    private func triggerDoubleCapsConversion(revertLayoutIfUnconverted: String?) {
+        guard let operation = beginInputOperation() else { return }
+        let generation = self.generation
+        let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.015) { [weak self] in
+            guard let self, self.endInputOperation(operation) else { return }
+            if self.generation == generation, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+                self.manualConversion(changeCase: false) {
+                    if let revert = revertLayoutIfUnconverted {
+                        self.switchToLayout(revert, silent: true, fromCaps: false)
+                    }
+                }
+            }
+            self.drainInput()
+        }
+    }
+    func manualConversion(changeCase: Bool, onNoOp: (() -> Void)? = nil) {
         guard changeCase || settings.value.canConvertLayout else {
             settings.message = Preferences.unsupportedConversionMessage
+            onNoOp?()
             return
         }
-        guard !busy, !IsSecureEventInputEnabled(), let focus = Focus.current(preferSpotlight:true), !focus.secure else { return }
+        guard !busy, !IsSecureEventInputEnabled(), let focus = Focus.current(preferSpotlight:true), !focus.secure else {
+            onNoOp?()
+            return
+        }
         if let selection = focus.selected, !selection.isEmpty, changeCase || !focus.terminal || buffer.convertible.isEmpty {
-            replaceSelection(selection, focus:focus, changeCase:changeCase)
+            replaceSelection(selection, focus:focus, changeCase:changeCase, onNoOp: onNoOp)
             return
         }
         // Clicks / navigation invalidate the physical buffer, so a pointer selection
         // in an opaque renderer must use the original's clipboard acquisition path.
         if changeCase || (undo == nil && buffer.convertible.isEmpty) {
-            guard let operation = beginInputOperation() else { return }
+            guard let operation = beginInputOperation() else {
+                onNoOp?()
+                return
+            }
             let generation = self.generation
             access.copySelection(from:focus) { [weak self] selection in
                 guard let self, self.endInputOperation(operation) else { return }
                 if let selection, self.generation == generation, focus.stillFocused() {
-                    self.replaceSelection(selection, focus:focus, changeCase:changeCase)
+                    self.replaceSelection(selection, focus:focus, changeCase:changeCase, onNoOp: onNoOp)
+                } else {
+                    onNoOp?()
                 }
                 self.drainInput()
             }
             return
         }
-        guard !changeCase else { return }
-        if let undo, undo.focus.stillFocused() {
-            self.undo = nil
-            performTyped(before:undo.after,after:undo.before,suffix:undo.suffix,appendKey:nil,focus:focus,
-                         purpose:.undo(learn:undo.automatic ? (undo.learningWord ?? undo.before) : nil),targetSource:undo.source)
+        guard !changeCase else {
+            onNoOp?()
             return
         }
-        guard let owner, owner.stillFocused(), !buffer.convertible.isEmpty else { settings.message = "Нет выделения или набранного слова для конвертации"; return }
+        if let undo, undo.focus.stillFocused() {
+            self.undo = nil
+            if !performTyped(before:undo.after,after:undo.before,suffix:undo.suffix,appendKey:nil,focus:focus,
+                             purpose:.undo(learn:undo.automatic ? (undo.learningWord ?? undo.before) : nil),targetSource:undo.source) {
+                onNoOp?()
+            }
+            return
+        }
+        guard let owner, owner.stillFocused(), !buffer.convertible.isEmpty else {
+            settings.message = "Нет выделения или набранного слова для конвертации"
+            onNoOp?()
+            return
+        }
         let word = buffer.convertible, suffix = buffer.suffix
         if suffix.isEmpty { diagnose(.whileTyping, "manualBeforeBoundary", word: word) }
         let after = convert(word)
         let rule = manualLearningRule(before: word, after: after)
-        performTyped(before:word,after:after,suffix:suffix,appendKey:nil,focus:focus,purpose:.manual(rule))
+        if !performTyped(before:word,after:after,suffix:suffix,appendKey:nil,focus:focus,purpose:.manual(rule)) {
+            onNoOp?()
+        }
     }
     func manualLearningRule(before: String, after: String) -> UserRule? {
         guard before != after, !before.isEmpty, before.count < 32,
@@ -803,11 +965,14 @@ final class KeyboardEngine {
         lastManualRule = nil
         settings.saveExactRule(rule)
     }
-    private func replaceSelection(_ selection: String, focus: Focus, changeCase: Bool) {
+    private func replaceSelection(_ selection: String, focus: Focus, changeCase: Bool, onNoOp: (() -> Void)? = nil) {
         let pc = settings.value.russian.contains("Win")
         let replacement = changeCase ? LayoutConversion.changeCase(selection) : LayoutConversion.selection(selection,pc:pc)
         guard replacement != selection, !IsSecureEventInputEnabled(), focus.stillFocused(),
-              let operation = beginInputOperation() else { return }
+              let operation = beginInputOperation() else {
+            onNoOp?()
+            return
+        }
         reset()
         let generation = self.generation
         let manualRule = changeCase ? nil : manualLearningRule(before:selection,after:replacement)
@@ -827,8 +992,18 @@ final class KeyboardEngine {
                 self.sound("selection")
                 if !changeCase && self.generation == generation && focus.stillFocused() {
                     self.completeManualConversion(manualRule, after: readback, in: focus)
-                    if self.settings.value.switchAfterSelection { self.switchLayout(silent:true); self.showFeedback(pid:focus.pid,source:Layouts.currentID) }
+                    if self.settings.value.switchAfterSelection {
+                        let target = self.layoutMatching(replacement)
+                        self.silentSourceChange = target
+                        if Layouts.select(target) {
+                            self.showFeedback(pid: focus.pid, source: target)
+                        } else {
+                            self.silentSourceChange = nil
+                        }
+                    }
                 }
+            } else {
+                onNoOp?()
             }
         }
     }
