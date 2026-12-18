@@ -348,6 +348,62 @@ final class CoreTests {
         XCTAssertFalse(sm.isPressed)
         XCTAssertNil(sm.activeHoldTargetLayout)
         XCTAssertNil(sm.reset())
+
+        // 15. Double-tap works up to 500ms
+        sm = CapsLockStateMachine()
+        _ = sm.onCapsDown(nowMs: 14000, isShift: false, isCtrl: false, isOpt: false, isCmd: false, currentLayout: en, alternateLayout: ru, config: allOn)
+        _ = sm.onCapsUp(nowMs: 14050, config: allOn)
+        act = sm.onCapsDown(nowMs: 14500, isShift: false, isCtrl: false, isOpt: false, isCmd: false, currentLayout: ru, alternateLayout: en, config: allOn)
+        XCTAssertTrue(act.triggerDoubleTap)
+    }
+
+    func testTextEditingHelpers() {
+        // mirrorCapitalization
+        XCTAssertEqual(TextEditingHelpers.mirrorCapitalization(from: "Ghbdtn", onto: "привет"), "Привет")
+        XCTAssertEqual(TextEditingHelpers.mirrorCapitalization(from: "GHBDTN", onto: "привет"), "ПРИВЕТ")
+        XCTAssertEqual(TextEditingHelpers.mirrorCapitalization(from: "ghbdtn", onto: "привет"), "привет")
+        XCTAssertEqual(TextEditingHelpers.mirrorCapitalization(from: "gHbDtN", onto: "привет"), "пРиВеТ")
+        XCTAssertEqual(TextEditingHelpers.mirrorCapitalization(from: "AB", onto: "привет"), "ПРИВЕТ")
+        XCTAssertEqual(TextEditingHelpers.mirrorCapitalization(from: "Ab", onto: "привет"), "Привет")
+
+        // normalizedCaseInsensitiveMatch
+        XCTAssertEqual(TextEditingHelpers.normalizedCaseInsensitiveMatch(value: "Ghbdtn", endUTF16: 6, expected: "ghbdtn"), "Ghbdtn")
+        XCTAssertEqual(TextEditingHelpers.normalizedCaseInsensitiveMatch(value: "open\u{00a0}Ghbdtn", endUTF16: 11, expected: "open ghbdtn"), "open\u{00a0}Ghbdtn")
+        XCTAssertNil(TextEditingHelpers.normalizedCaseInsensitiveMatch(value: "hi", endUTF16: 2, expected: "hello"))
+        XCTAssertNil(TextEditingHelpers.normalizedCaseInsensitiveMatch(value: "hello", endUTF16: 5, expected: "world"))
+        XCTAssertNil(TextEditingHelpers.normalizedCaseInsensitiveMatch(value: "hello", endUTF16: 6, expected: "hello"))
+
+        // isInlineAutocompleteSelection
+        XCTAssertTrue(TextEditingHelpers.isInlineAutocompleteSelection(value: "ghbdtn world", rangeLocation: 6, rangeLength: 6, typedWord: "ghbdtn", isSpotlight: true))
+        XCTAssertFalse(TextEditingHelpers.isInlineAutocompleteSelection(value: "ghbdtn", rangeLocation: 0, rangeLength: 6, typedWord: "", isSpotlight: true))
+        XCTAssertTrue(TextEditingHelpers.isInlineAutocompleteSelection(value: "apple.com/mac", rangeLocation: 5, rangeLength: 8, typedWord: "apple", isSpotlight: false))
+        XCTAssertFalse(TextEditingHelpers.isInlineAutocompleteSelection(value: "hello world", rangeLocation: 0, rangeLength: 5, typedWord: "hello", isSpotlight: false))
+        XCTAssertFalse(TextEditingHelpers.isInlineAutocompleteSelection(value: "hello world", rangeLocation: 6, rangeLength: 2, typedWord: "hello", isSpotlight: false))
+
+        // extractWordBeforeCaret
+        XCTAssertEqual(
+            TextEditingHelpers.extractWordBeforeCaret(value: "ghbdtn", caretUTF16: 6),
+            ExtractedCaretWord(word: "ghbdtn", trailingSpace: "", startUTF16: 0)
+        )
+        XCTAssertEqual(
+            TextEditingHelpers.extractWordBeforeCaret(value: "hello ghbdtn", caretUTF16: 12),
+            ExtractedCaretWord(word: "ghbdtn", trailingSpace: "", startUTF16: 6)
+        )
+        XCTAssertEqual(
+            TextEditingHelpers.extractWordBeforeCaret(value: "hello ghbdtn ", caretUTF16: 13),
+            ExtractedCaretWord(word: "ghbdtn", trailingSpace: " ", startUTF16: 6)
+        )
+        XCTAssertNil(TextEditingHelpers.extractWordBeforeCaret(value: "hello ghbdtn  ", caretUTF16: 14))
+        XCTAssertNil(TextEditingHelpers.extractWordBeforeCaret(value: "12345", caretUTF16: 5))
+        XCTAssertEqual(
+            TextEditingHelpers.extractWordBeforeCaret(value: "руддщ test", caretUTF16: 5),
+            ExtractedCaretWord(word: "руддщ", trailingSpace: "", startUTF16: 0)
+        )
+
+        // detectToRussian
+        XCTAssertEqual(TextEditingHelpers.detectToRussian(for: "ghbdtn"), true)
+        XCTAssertEqual(TextEditingHelpers.detectToRussian(for: "руддщ"), false)
+        XCTAssertNil(TextEditingHelpers.detectToRussian(for: "12345!"))
     }
 }
 
@@ -373,6 +429,7 @@ tests.testOriginalRuleFlags()
 tests.testUserRulesDuringPartialTyping()
 tests.testRuleOrderAndUserOverride()
 tests.testCapsLockStateMachine()
+tests.testTextEditingHelpers()
 print("PASS: \(checks) assertions")
 let root = URL(fileURLWithPath:FileManager.default.currentDirectoryPath)
 if let dictionary = try? String(contentsOf:root.appendingPathComponent("Resources/ps.dat.txt"),encoding:.utf8), let triggers = try? String(contentsOf:root.appendingPathComponent("Resources/triggers.dat.txt"),encoding:.utf8) {

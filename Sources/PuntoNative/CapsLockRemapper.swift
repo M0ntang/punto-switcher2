@@ -6,6 +6,7 @@ import IOKit.hidsystem
 
 protocol CapsLockRemapping: AnyObject {
     func setRemapEnabled(_ enabled: Bool)
+    func disableRemapSynchronously()
     func toggleHardwareCapsLock()
 }
 
@@ -21,6 +22,7 @@ final class CapsLockRemapper: CapsLockRemapping, @unchecked Sendable {
     }
 
     private let lock = NSLock()
+    private let hidQueue = DispatchQueue(label: "dev.rshagiev.PuntoNative.hidutil", qos: .userInitiated)
     private var isRemapped = false
     private var hooksInstalled = false
     private var signalSources: [DispatchSourceSignal] = []
@@ -90,11 +92,25 @@ final class CapsLockRemapper: CapsLockRemapping, @unchecked Sendable {
 
         if enabled {
             installTerminationSafetyHooks()
-            setHardwareCapsLockState(false)
-            applyCapsToF18PreservingOtherMappings()
-        } else {
-            removeCapsToF18PreservingOtherMappings()
         }
+
+        hidQueue.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let desired = self.isRemapped
+            self.lock.unlock()
+            guard desired == enabled else { return }
+            if enabled {
+                self.setHardwareCapsLockState(false)
+                self.applyCapsToF18PreservingOtherMappings()
+            } else {
+                self.removeCapsToF18PreservingOtherMappings()
+            }
+        }
+    }
+
+    func disableRemapSynchronously() {
+        restoreSyncOnExit()
     }
 
     func toggleHardwareCapsLock() {
@@ -203,12 +219,15 @@ final class CapsLockRemapper: CapsLockRemapping, @unchecked Sendable {
             self.pendingReapplyWorkItem?.cancel()
             let item = DispatchWorkItem { [weak self] in
                 guard let self else { return }
-                self.lock.lock()
-                let active = self.isRemapped
-                self.lock.unlock()
-                guard active else { return }
-                self.setHardwareCapsLockState(false)
-                self.applyCapsToF18PreservingOtherMappings()
+                self.hidQueue.async { [weak self] in
+                    guard let self else { return }
+                    self.lock.lock()
+                    let active = self.isRemapped
+                    self.lock.unlock()
+                    guard active else { return }
+                    self.setHardwareCapsLockState(false)
+                    self.applyCapsToF18PreservingOtherMappings()
+                }
             }
             self.pendingReapplyWorkItem = item
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: item)

@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import Carbon
+import PuntoCore
 
 struct TextEditReadback {
     let start: Int
@@ -47,13 +48,13 @@ struct Focus {
               spotlightAppIDs.contains(app.bundleIdentifier ?? "") else { return nil }
         return app
     }
-    static func current(preferSpotlight: Bool = false) -> Focus? {
+    static func current(preferSpotlight: Bool = false, timeout: Float? = nil) -> Focus? {
         // The Spotlight overlay can receive keys while the previous app stays frontmost.
         let spotlight = preferSpotlight ? focusedSpotlight() : nil
         guard let app = spotlight ?? NSWorkspace.shared.frontmostApplication else { return nil }
-        let timeout: Float = spotlight == nil ? 0.005 : 0.025
+        let resolvedTimeout: Float = timeout ?? (spotlight == nil ? 0.015 : 0.025)
         let root = AXUIElementCreateApplication(app.processIdentifier)
-        AXUIElementSetMessagingTimeout(root, timeout)
+        AXUIElementSetMessagingTimeout(root, resolvedTimeout)
         if enabledApps.insert(app.processIdentifier).inserted {
             // Electron exposes its renderer's native accessibility tree on request.
             _ = AXUIElementSetAttributeValue(root, "AXManualAccessibility" as CFString, kCFBooleanTrue)
@@ -63,7 +64,7 @@ struct Focus {
             guard AXUIElementCopyAttributeValue(root, name as CFString, &raw) == .success,
                   let raw, CFGetTypeID(raw) == AXUIElementGetTypeID() else { return nil }
             let value = raw as! AXUIElement
-            AXUIElementSetMessagingTimeout(value, timeout)
+            AXUIElementSetMessagingTimeout(value, resolvedTimeout)
             return value
         }
         return Focus(pid: app.processIdentifier, element: elementAttribute(kAXFocusedUIElementAttribute),
@@ -93,6 +94,59 @@ struct Focus {
         guard let element, let value = AXValueCreate(.cfRange, &selection) else { return false }
         return AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, value) == .success
     }
+    enum AtomicEraseMode {
+        case selectAllAndBackspace
+        case axSelectAndBackspace(originalCaret: CFRange)
+    }
+    func hasInlineAutocomplete(matching typedWord: String) -> Bool {
+        guard let value, let range else { return false }
+        return TextEditingHelpers.isInlineAutocompleteSelection(
+            value: value,
+            rangeLocation: range.location,
+            rangeLength: range.length,
+            typedWord: typedWord,
+            isSpotlight: spotlightSearch
+        )
+    }
+    func wordBeforeCaret() -> ExtractedCaretWord? {
+        guard editable, !terminal, !secure, let value, let range else { return nil }
+        let allowed = range.length == 0 || TextEditingHelpers.isInlineAutocompleteSelection(
+            value: value,
+            rangeLocation: range.location,
+            rangeLength: range.length,
+            typedWord: "",
+            isSpotlight: spotlightSearch
+        )
+        guard allowed else { return nil }
+        return TextEditingHelpers.extractWordBeforeCaret(value: value, caretUTF16: range.location)
+    }
+    func prepareAtomicEndErase(typedTail: String) -> AtomicEraseMode? {
+        guard !typedTail.isEmpty, let value, let range else { return nil }
+        let valueLen = (value as NSString).length
+        guard TextEditingHelpers.normalizedCaseInsensitiveMatch(value: value, endUTF16: range.location, expected: typedTail) != nil else {
+            return nil
+        }
+        let start = range.location - typedTail.utf16.count
+        let atEnd = (range.location + range.length == valueLen)
+        guard atEnd else { return nil }
+        if spotlightSearch && start == 0 {
+            return .selectAllAndBackspace
+        }
+        let selectLen = valueLen - start
+        guard selectLen >= typedTail.utf16.count,
+              setSelection(CFRange(location: start, length: selectLen)) else {
+            return nil
+        }
+        let currentLen = ((self.value ?? value) as NSString).length
+        if let actual = self.range,
+           actual.location == start,
+           actual.length >= typedTail.utf16.count,
+           actual.location + actual.length == currentLen {
+            return .axSelectAndBackspace(originalCaret: range)
+        }
+        _ = setSelection(range)
+        return nil
+    }
     func selectTypedTail(_ text: String, preserving suffix: String = "") -> CFRange? {
         guard let value, let caret = range, caret.length == 0, !text.isEmpty else { return nil }
         let query = value as NSString
@@ -101,8 +155,7 @@ struct Focus {
         guard suffix.isEmpty || text.hasSuffix(suffix), selectedLength > 0,
               caret.location >= length, caret.location <= query.length else { return nil }
         let start = caret.location - length
-        let tail = query.substring(with: NSRange(location: start, length: length))
-        guard tail.replacingOccurrences(of:"\u{00a0}",with:" ") == text.replacingOccurrences(of:"\u{00a0}",with:" "),
+        guard TextEditingHelpers.normalizedCaseInsensitiveMatch(value: value, endUTF16: caret.location, expected: text) != nil,
               setSelection(CFRange(location: start, length: selectedLength)) else { return nil }
         guard let selection = range, selection.location == start, selection.length == selectedLength else {
             _ = setSelection(caret)
@@ -118,10 +171,15 @@ struct Focus {
         guard let f = Self.current(preferSpotlight:Self.spotlightAppIDs.contains(appID)), pid == f.pid, !f.secure else { return false }
         if spotlightSearch, !f.spotlightSearch { return false }
         if let window, let other = f.window, !CFEqual(window, other) { return false }
-        // A renderer may replace its AX object during an edit. For exposed text fields,
-        // keep the stronger identity check; opaque editors rely on the physical session,
-        // which is invalidated by clicks, navigation and app activation.
-        if let element, let other = f.element, editable, f.editable, !CFEqual(element, other) { return false }
+        // Native single-line fields keep stable AX identity. Multi-line / web / Electron
+        // AXTextAreas frequently recreate their AX node between keystrokes and conversion.
+        if let element, let other = f.element, editable {
+            if !f.editable { return false }
+            let role = attribute(kAXRoleAttribute) as? String
+            if (role == kAXTextFieldRole || role == kAXComboBoxRole), !CFEqual(element, other) {
+                return false
+            }
+        }
         return true
     }
     var terminal: Bool { ["com.apple.Terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty", "dev.warp.Warp-Stable", "net.kovidgoyal.kitty", "org.alacritty"].contains(appID) }

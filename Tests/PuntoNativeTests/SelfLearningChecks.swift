@@ -1,5 +1,15 @@
 import AppKit
+import Carbon
 import PuntoCore
+
+private final class MockCapsLockRemapper: CapsLockRemapping {
+    var enabledCalls: [Bool] = []
+    var disabledSyncCount = 0
+    var toggledCount = 0
+    func setRemapEnabled(_ enabled: Bool) { enabledCalls.append(enabled) }
+    func disableRemapSynchronously() { disabledSyncCount += 1 }
+    func toggleHardwareCapsLock() { toggledCount += 1 }
+}
 
 // This check target feeds events directly to KeyboardEngine without changing macOS.
 private var secureInputEnabled = false
@@ -33,7 +43,8 @@ struct SelfLearningChecks {
             try checks.testReadbackDistinguishesDeliveryFromEditorChange()
             try checks.testRememberedManualCorrectionBecomesAnExactRule()
             try checks.testConversionDiagnosticsAreOptInAndExportInOrder()
-            print("PASS: modifier chords, event tap recovery, Secure Input, self-learning and diagnostic export")
+            try checks.testCapsLockStuckKeyRecoveryAndDoubleTapPreservesBuffer()
+            print("PASS: modifier chords, event tap recovery, Secure Input, self-learning, Caps Lock recovery and diagnostic export")
         } catch {
             FileHandle.standardError.write(Data("\(error)\n".utf8))
             exit(EXIT_FAILURE)
@@ -469,6 +480,78 @@ struct SelfLearningChecks {
         try check(wrappedEvents.count == 400)
         try check(wrappedEvents.first?["reason"] as? String == "event11")
         try check(wrappedEvents.last?["reason"] as? String == "secureInput")
+    }
+
+    func testCapsLockStuckKeyRecoveryAndDoubleTapPreservesBuffer() throws {
+        var nowMs: UInt64 = 1000
+        var capsDown = false
+        let remapper = MockCapsLockRemapper()
+        let folder = self.folder.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let originalLayout = Layouts.currentID
+        defer { _ = Layouts.select(originalLayout) }
+        let installedIDs = Layouts.all.compactMap { Layouts.property($0, kTISPropertyInputSourceID) }
+        var preferences = Preferences()
+        preferences.automatic = true
+        if let ru = installedIDs.first(where: { $0.contains("RussianWin") }) ?? installedIDs.first(where: { $0.contains("Russian") }) {
+            preferences.russian = ru
+        }
+        if let en = installedIDs.first(where: { $0 == "com.apple.keylayout.ABC" }) ?? installedIDs.first(where: { $0 == "com.apple.keylayout.US" }) {
+            preferences.english = en
+        }
+        try JSONEncoder().encode(preferences).write(to: folder.appendingPathComponent("settings.json"))
+        let engine = KeyboardEngine(
+            settings: Settings(folder: folder),
+            resources: resources,
+            capsRemapper: remapper,
+            monotonicMs: { nowMs },
+            isCapsKeyPhysicallyDown: { capsDown }
+        )
+        engine.ownerSource = engine.settings.value.english
+        _ = Layouts.select(engine.settings.value.english)
+
+        // 1. Stuck Caps Lock (missed keyUp) recovers on the next regular keyDown
+        guard let f18Down = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_F18), keyDown: true),
+              let letterA = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_ANSI_A), keyDown: true) else {
+            throw CheckFailure(line: #line)
+        }
+        capsDown = true
+        _ = engine.handle(.keyDown, f18Down)
+        try check(engine.capsState.isPressed)
+        // Simulate missed keyUp: hardware key is no longer down
+        capsDown = false
+        nowMs += 300
+        _ = engine.handle(.keyDown, letterA)
+        try check(!engine.capsState.isPressed)
+        try check(!engine.buffer.text.isEmpty)
+
+        // 2. Fresh non-autorepeat kVK_F18 keyDown recovers even if capsState was stuck true
+        nowMs += 1000
+        capsDown = true
+        _ = engine.handle(.keyDown, f18Down)
+        try check(engine.capsState.isPressed)
+        nowMs += 600
+        f18Down.setIntegerValueField(.keyboardEventAutorepeat, value: 0)
+        _ = engine.handle(.keyDown, f18Down)
+        try check(engine.capsState.isPressed)
+        // Verify buffer was preserved during the Caps Lock window even across duplicate inputSourceChanged calls
+        let savedBuffer = engine.buffer.text
+        try check(!savedBuffer.isEmpty)
+        engine.ownerSource = engine.settings.value.english
+        engine.lastInputSource = ""
+        engine.inputSourceChanged()
+        engine.lastInputSource = ""
+        engine.inputSourceChanged()
+        try check(engine.buffer.text == savedBuffer)
+
+        // 3. Releasing Caps Lock cleanly clears pressed state
+        guard let f18Up = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_F18), keyDown: false) else {
+            throw CheckFailure(line: #line)
+        }
+        capsDown = false
+        nowMs += 50
+        _ = engine.handle(.keyUp, f18Up)
+        try check(!engine.capsState.isPressed)
     }
 
     private func makeEngine(learning: Bool, showPrompt: Bool,

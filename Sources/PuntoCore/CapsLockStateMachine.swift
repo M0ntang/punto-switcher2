@@ -49,7 +49,7 @@ public struct CapsLockAction: Equatable, Sendable {
 public struct CapsLockStateMachine: Sendable {
     public static let holdThresholdMs: UInt64 = 200
     public static let doubleTapMinMs: UInt64 = 30
-    public static let doubleTapMaxMs: UInt64 = 450
+    public static let doubleTapMaxMs: UInt64 = 500
 
     public private(set) var isPressed = false
     private var nativeCapsPassthrough = false

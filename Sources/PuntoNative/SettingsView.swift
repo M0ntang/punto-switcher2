@@ -321,7 +321,7 @@ struct SettingsView: View {
                 settings.value.capsLockSwitch = true
                 settings.value.capsHoldSwitch = true
                 settings.value.doubleCapsConvert = true
-                settings.value.shortcuts = [Shortcut(),Shortcut(modifiers:Shortcut.option),Shortcut(key:6,modifiers:Shortcut.control | Shortcut.option),Shortcut(),Preferences.lunaShortcut,Preferences.lunaReviewShortcut]
+                settings.value.shortcuts = Preferences().shortcuts
             }
         }.formStyle(.grouped)
         .onAppear { systemCapsSwitchEnabled = Layouts.isSystemCapsLockSwitchEnabled }

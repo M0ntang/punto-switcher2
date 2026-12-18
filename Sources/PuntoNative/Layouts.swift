@@ -47,7 +47,7 @@ final class Layouts {
     struct Stroke { let key: UInt16; let flags: CGEventFlags; let text: String }
     private static var keyMaps: [String: [String: Stroke]] = [:]
     static func strokes(_ text: String, sourceID: String) -> [Stroke] {
-        if keyMaps[sourceID] == nil, let source = all.first(where: { property($0,kTISPropertyInputSourceID) == sourceID }) {
+        if keyMaps[sourceID] == nil, let source = source(forID: sourceID) {
             var map: [String: Stroke] = [:]
             // Prefer ordinary keys over Option dead-key combinations and keypad keys.
             for flags: CGEventFlags in [[], .maskShift, .maskAlternate, [.maskShift,.maskAlternate]] {
