@@ -5,11 +5,23 @@ public enum LayoutConversion {
     public static let english = "§qwertyuiop[]asdfghjkl;'\\`zxcvbnm,./±@#$%^&*QWERTYUIOP{}ASDFGHJKL:\"|~ZXCVBNM<>?"
     public static let russian = ">йцукенгшщзхъфывапролджэё]ячсмитьбю/<\"№%:,.;ЙЦУКЕНГШЩЗХЪФЫВАПРОЛДЖЭЁ[ЯЧСМИТЬБЮ?"
     public static let russianPC = "ёйцукенгшщзхъфывапролджэ\\]ячсмитьбю.Ё\"№;%:?*ЙЦУКЕНГШЩЗХЪФЫВАПРОЛДЖЭ/[ЯЧСМИТЬБЮ,"
-    public static func convert(_ text: String, toRussian: Bool, pc: Bool = false) -> String {
-        let ru = pc ? russianPC : russian
-        let from = Array(toRussian ? english : ru), to = Array(toRussian ? ru : english)
+    private static let enToRuMap = makeMap(from: english, to: russian)
+    private static let ruToEnMap = makeMap(from: russian, to: english)
+    private static let enToRuPCMap = makeMap(from: english, to: russianPC)
+    private static let ruPCToEnMap = makeMap(from: russianPC, to: english)
+    private static func makeMap(from source: String, to target: String) -> [Character: Character] {
         var map: [Character: Character] = [:]
-        for (a,b) in zip(from,to) where map[a] == nil { map[a] = b }
+        for (a, b) in zip(source, target) where map[a] == nil { map[a] = b }
+        return map
+    }
+    public static func convert(_ text: String, toRussian: Bool, pc: Bool = false) -> String {
+        let map: [Character: Character]
+        switch (toRussian, pc) {
+        case (true, false): map = enToRuMap
+        case (false, false): map = ruToEnMap
+        case (true, true): map = enToRuPCMap
+        case (false, true): map = ruPCToEnMap
+        }
         return String(text.map { map[$0] ?? $0 })
     }
     public static func selection(_ text: String, pc: Bool = false) -> String {

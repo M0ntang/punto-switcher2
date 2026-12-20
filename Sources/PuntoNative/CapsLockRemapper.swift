@@ -6,6 +6,8 @@ import IOKit.hidsystem
 
 protocol CapsLockRemapping: AnyObject {
     func setRemapEnabled(_ enabled: Bool)
+    func reapplyIfEnabled(clearHardwareCapsLock: Bool)
+    func verifyAndReapplyIfMissing()
     func disableRemapSynchronously()
     func toggleHardwareCapsLock()
 }
@@ -15,6 +17,7 @@ final class CapsLockRemapper: CapsLockRemapping, @unchecked Sendable {
 
     static let capsLockUsage: UInt64 = 0x700000039
     static let f18Usage: UInt64 = 0x70000006D
+    private static let keyboardMatching = #"{"PrimaryUsagePage":1,"PrimaryUsage":6}"#
 
     struct MappingPair: Equatable, Hashable, Sendable {
         let src: UInt64
@@ -27,8 +30,10 @@ final class CapsLockRemapper: CapsLockRemapping, @unchecked Sendable {
     private var hooksInstalled = false
     private var signalSources: [DispatchSourceSignal] = []
     private var workspaceObservers: [NSObjectProtocol] = []
+    private var distributedObservers: [NSObjectProtocol] = []
     private var hidManager: IOHIDManager?
     private var pendingReapplyWorkItem: DispatchWorkItem?
+    private var pendingFollowUpWorkItem: DispatchWorkItem?
 
     private init() {}
 
@@ -64,7 +69,21 @@ final class CapsLockRemapper: CapsLockRemapping, @unchecked Sendable {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.scheduleReapplyIfEnabled()
+            self?.scheduleReapplyIfEnabled(staggeredRetry: true)
+        }
+        let screensWakeObs = wsCenter.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.scheduleReapplyIfEnabled(staggeredRetry: true)
+        }
+        let sessionActiveObs = wsCenter.addObserver(
+            forName: NSWorkspace.sessionDidBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.scheduleReapplyIfEnabled(staggeredRetry: true)
         }
         let powerOffObs = wsCenter.addObserver(
             forName: NSWorkspace.willPowerOffNotification,
@@ -73,8 +92,16 @@ final class CapsLockRemapper: CapsLockRemapping, @unchecked Sendable {
         ) { [weak self] _ in
             self?.restoreSyncOnExit()
         }
+        let unlockedObs = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.apple.screenIsUnlocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.scheduleReapplyIfEnabled(staggeredRetry: true)
+        }
         lock.lock()
-        workspaceObservers.append(contentsOf: [wakeObs, powerOffObs])
+        workspaceObservers.append(contentsOf: [wakeObs, screensWakeObs, sessionActiveObs, powerOffObs])
+        distributedObservers.append(unlockedObs)
         lock.unlock()
 
         installHIDKeyboardObserverOnMain()
@@ -109,8 +136,50 @@ final class CapsLockRemapper: CapsLockRemapping, @unchecked Sendable {
         }
     }
 
+    func reapplyIfEnabled(clearHardwareCapsLock: Bool) {
+        hidQueue.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let active = self.isRemapped
+            self.lock.unlock()
+            guard active else { return }
+            if clearHardwareCapsLock {
+                self.setHardwareCapsLockState(false)
+            }
+            self.applyCapsToF18PreservingOtherMappings()
+        }
+    }
+
+    func verifyAndReapplyIfMissing() {
+        hidQueue.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let active = self.isRemapped
+            self.lock.unlock()
+            guard active else { return }
+            if let out = self.runHidutilOutput(arguments: ["property", "--matching", Self.keyboardMatching, "--get", "UserKeyMapping"]),
+               Self.keyboardMappingNeedsReapply(from: out) {
+                self.applyCapsToF18PreservingOtherMappings()
+            }
+        }
+    }
+
     func disableRemapSynchronously() {
-        restoreSyncOnExit()
+        if Thread.isMainThread {
+            pendingReapplyWorkItem?.cancel()
+            pendingReapplyWorkItem = nil
+            pendingFollowUpWorkItem?.cancel()
+            pendingFollowUpWorkItem = nil
+        }
+        lock.lock()
+        let wasRemapped = isRemapped
+        isRemapped = false
+        lock.unlock()
+
+        guard wasRemapped else { return }
+        hidQueue.sync {
+            self.removeCapsToF18PreservingOtherMappings()
+        }
     }
 
     func toggleHardwareCapsLock() {
@@ -181,8 +250,31 @@ final class CapsLockRemapper: CapsLockRemapping, @unchecked Sendable {
         return UInt64(raw)
     }
 
+    static func keyboardMappingNeedsReapply(from output: String) -> Bool {
+        let target = MappingPair(src: capsLockUsage, dst: f18Usage)
+        let headerPattern = #"^[0-9A-Fa-f]+\s+UserKeyMapping\b"#
+        guard let headerRegex = try? NSRegularExpression(pattern: headerPattern, options: [.anchorsMatchLines]) else {
+            return !parseExistingMappings(from: output).contains(target)
+        }
+        let nsOut = output as NSString
+        let headers = headerRegex.matches(in: output, range: NSRange(location: 0, length: nsOut.length))
+        guard !headers.isEmpty else {
+            return !parseExistingMappings(from: output).contains(target)
+        }
+        for index in headers.indices {
+            let start = headers[index].range.location
+            let end = index + 1 < headers.count ? headers[index + 1].range.location : nsOut.length
+            let block = nsOut.substring(with: NSRange(location: start, length: end - start))
+            if !parseExistingMappings(from: block).contains(target) {
+                return true
+            }
+        }
+        return false
+    }
+
     private func applyCapsToF18PreservingOtherMappings() {
-        var existing = readExistingMappings().filter {
+        guard let current = readExistingMappings() else { return }
+        var existing = current.filter {
             !($0.src == Self.capsLockUsage && $0.dst == Self.f18Usage)
         }
         existing.append(MappingPair(src: Self.capsLockUsage, dst: Self.f18Usage))
@@ -190,15 +282,19 @@ final class CapsLockRemapper: CapsLockRemapping, @unchecked Sendable {
     }
 
     private func removeCapsToF18PreservingOtherMappings() {
-        let remaining = readExistingMappings().filter {
-            !($0.src == Self.capsLockUsage && $0.dst == Self.f18Usage)
+        if let existing = readExistingMappings() {
+            let remaining = existing.filter {
+                !($0.src == Self.capsLockUsage && $0.dst == Self.f18Usage)
+            }
+            setMappings(remaining)
+        } else {
+            setMappings([])
         }
-        setMappings(remaining)
     }
 
-    private func readExistingMappings() -> [MappingPair] {
-        guard let out = runHidutilOutput(arguments: ["property", "--get", "UserKeyMapping"]) else {
-            return []
+    private func readExistingMappings() -> [MappingPair]? {
+        guard let out = runHidutilOutput(arguments: ["property", "--matching", Self.keyboardMatching, "--get", "UserKeyMapping"]) else {
+            return nil
         }
         return Self.parseExistingMappings(from: out)
     }
@@ -213,24 +309,24 @@ final class CapsLockRemapper: CapsLockRemapping, @unchecked Sendable {
         runHidutilSet(mappings: dicts)
     }
 
-    private func scheduleReapplyIfEnabled() {
+    private func scheduleReapplyIfEnabled(staggeredRetry: Bool = false) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.pendingReapplyWorkItem?.cancel()
+            self.pendingFollowUpWorkItem?.cancel()
+            self.pendingFollowUpWorkItem = nil
             let item = DispatchWorkItem { [weak self] in
-                guard let self else { return }
-                self.hidQueue.async { [weak self] in
-                    guard let self else { return }
-                    self.lock.lock()
-                    let active = self.isRemapped
-                    self.lock.unlock()
-                    guard active else { return }
-                    self.setHardwareCapsLockState(false)
-                    self.applyCapsToF18PreservingOtherMappings()
-                }
+                self?.reapplyIfEnabled(clearHardwareCapsLock: false)
             }
             self.pendingReapplyWorkItem = item
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: item)
+            if staggeredRetry {
+                let followUp = DispatchWorkItem { [weak self] in
+                    self?.verifyAndReapplyIfMissing()
+                }
+                self.pendingFollowUpWorkItem = followUp
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: followUp)
+            }
         }
     }
 
@@ -247,9 +343,9 @@ final class CapsLockRemapper: CapsLockRemapping, @unchecked Sendable {
             IOHIDManagerRegisterDeviceMatchingCallback(manager, { ctx, _, _, _ in
                 guard let ctx else { return }
                 let remapper = Unmanaged<CapsLockRemapper>.fromOpaque(ctx).takeUnretainedValue()
-                remapper.scheduleReapplyIfEnabled()
+                remapper.scheduleReapplyIfEnabled(staggeredRetry: false)
             }, context)
-            IOHIDManagerScheduleWithRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
+            IOHIDManagerScheduleWithRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
             _ = IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
             self.lock.lock()
             self.hidManager = manager

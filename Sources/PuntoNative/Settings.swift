@@ -42,7 +42,7 @@ struct Preferences: Codable {
 }
 
 final class Settings: ObservableObject {
-    @Published var value: Preferences { didSet { save() } }
+    @Published var value: Preferences { didSet { dirty = true; save() } }
     @Published var selectedSection = "Основные"
     @Published var keyboardBlocker: KeyboardStartBlocker?
     @Published var running = false
@@ -54,6 +54,7 @@ final class Settings: ObservableObject {
     let activity: LocalActivity
     let existingInstall: Bool
     private var saveTask: DispatchWorkItem?
+    private var dirty = false
     init(folder: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/PuntoNative")) {
         self.folder = folder
         let url = folder.appendingPathComponent("settings.json")
@@ -118,9 +119,14 @@ final class Settings: ObservableObject {
         updated.exceptions.removeAll { $0 == id }
         value = updated
     }
-    func flush() {
+    func flush(force: Bool = false) {
+        saveTask?.cancel(); saveTask = nil
+        guard dirty || force else { return }
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        if let d = try? JSONEncoder().encode(value) { try? d.write(to: folder.appendingPathComponent("settings.json"), options: .atomic) }
+        if let d = try? JSONEncoder().encode(value),
+           (try? d.write(to: folder.appendingPathComponent("settings.json"), options: .atomic)) != nil {
+            dirty = false
+        }
     }
     private func save() { saveTask?.cancel(); let t = DispatchWorkItem { [weak self] in self?.flush() }; saveTask = t; DispatchQueue.main.asyncAfter(deadline: .now()+0.4, execute: t) }
     func setLogin(_ enabled: Bool) {

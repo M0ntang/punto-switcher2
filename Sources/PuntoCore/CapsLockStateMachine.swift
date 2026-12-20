@@ -80,9 +80,13 @@ public struct CapsLockStateMachine: Sendable {
         isCmd: Bool,
         currentLayout: String,
         alternateLayout: String,
-        config: CapsLockConfig
+        config: CapsLockConfig,
+        isRepeat: Bool = false
     ) -> CapsLockAction {
         if (isCmd || isOpt) && !isCtrl {
+            if !isRepeat {
+                nativeCapsPassthrough = false
+            }
             if !nativeCapsPassthrough {
                 nativeCapsPassthrough = true
                 lastTapMs = 0
@@ -91,6 +95,8 @@ public struct CapsLockStateMachine: Sendable {
             }
             return CapsLockAction(suppressKey: true)
         }
+
+        nativeCapsPassthrough = false
 
         if isCtrl {
             return CapsLockAction(suppressKey: true)
@@ -143,13 +149,9 @@ public struct CapsLockStateMachine: Sendable {
     }
 
     public mutating func onCapsUp(nowMs: UInt64, config: CapsLockConfig) -> CapsLockAction {
-        if nativeCapsPassthrough {
-            nativeCapsPassthrough = false
-            return CapsLockAction(suppressKey: true)
-        }
-
         if isPressed {
             isPressed = false
+            nativeCapsPassthrough = false
             if holdSwitched {
                 holdSwitched = false
                 let heldMs = nowMs >= pressTimeMs ? (nowMs - pressTimeMs) : 0
@@ -172,6 +174,11 @@ public struct CapsLockStateMachine: Sendable {
                     )
                 }
             }
+            return CapsLockAction(suppressKey: true)
+        }
+
+        if nativeCapsPassthrough {
+            nativeCapsPassthrough = false
             return CapsLockAction(suppressKey: true)
         }
 

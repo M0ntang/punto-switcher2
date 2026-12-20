@@ -8,6 +8,11 @@ final class CodexConnection:ObservableObject {
     @Published private(set) var checkedAt:Date?
     private var process:Process?
     private var generation = UUID()
+    deinit {
+        if let process, process.isRunning {
+            process.terminate()
+        }
+    }
     var title:String {
         switch status {
         case .checking: return "Проверяю Codex…"

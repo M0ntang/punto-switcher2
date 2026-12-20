@@ -319,7 +319,7 @@ final class CoreTests {
         XCTAssertTrue(act.resetBuffer)
         XCTAssertNil(act.switchToLayout)
         // Auto-repeat with Cmd held
-        act = sm.onCapsDown(nowMs: 11080, isShift: false, isCtrl: false, isOpt: false, isCmd: true, currentLayout: en, alternateLayout: ru, config: allOn)
+        act = sm.onCapsDown(nowMs: 11080, isShift: false, isCtrl: false, isOpt: false, isCmd: true, currentLayout: en, alternateLayout: ru, config: allOn, isRepeat: true)
         XCTAssertTrue(act.suppressKey)
         XCTAssertFalse(act.toggleNativeCapsLock)
         _ = sm.onCapsUp(nowMs: 11120, config: allOn)
@@ -355,6 +355,29 @@ final class CoreTests {
         _ = sm.onCapsUp(nowMs: 14050, config: allOn)
         act = sm.onCapsDown(nowMs: 14500, isShift: false, isCtrl: false, isOpt: false, isCmd: false, currentLayout: ru, alternateLayout: en, config: allOn)
         XCTAssertTrue(act.triggerDoubleTap)
+
+        // 16. Lost keyUp after Cmd+CapsLock does not block next non-repeat Cmd+CapsLock toggle
+        sm = CapsLockStateMachine()
+        act = sm.onCapsDown(nowMs: 15000, isShift: false, isCtrl: false, isOpt: false, isCmd: true, currentLayout: en, alternateLayout: ru, config: allOn, isRepeat: false)
+        XCTAssertTrue(act.toggleNativeCapsLock)
+        // Auto-repeat with Cmd still held does not re-toggle
+        act = sm.onCapsDown(nowMs: 15080, isShift: false, isCtrl: false, isOpt: false, isCmd: true, currentLayout: en, alternateLayout: ru, config: allOn, isRepeat: true)
+        XCTAssertFalse(act.toggleNativeCapsLock)
+        // Simulate missed keyUp: next non-repeat Cmd+CapsLock toggles again
+        act = sm.onCapsDown(nowMs: 15400, isShift: false, isCtrl: false, isOpt: false, isCmd: true, currentLayout: en, alternateLayout: ru, config: allOn, isRepeat: false)
+        XCTAssertTrue(act.toggleNativeCapsLock)
+
+        // 17. Lost keyUp after Cmd+CapsLock followed by normal CapsLock down+up does not leave isPressed stuck
+        sm = CapsLockStateMachine()
+        act = sm.onCapsDown(nowMs: 16000, isShift: false, isCtrl: false, isOpt: false, isCmd: true, currentLayout: en, alternateLayout: ru, config: allOn, isRepeat: false)
+        XCTAssertTrue(act.toggleNativeCapsLock)
+        // Missed keyUp; next press is a normal Caps Lock tap
+        act = sm.onCapsDown(nowMs: 16500, isShift: false, isCtrl: false, isOpt: false, isCmd: false, currentLayout: en, alternateLayout: ru, config: allOn)
+        XCTAssertTrue(sm.isPressed)
+        XCTAssertEqual(act.switchToLayout, ru)
+        act = sm.onCapsUp(nowMs: 16560, config: allOn)
+        XCTAssertFalse(sm.isPressed)
+        XCTAssertTrue(act.suppressKey)
     }
 
     func testTextEditingHelpers() {

@@ -38,7 +38,7 @@ final class LunaCorrection: NSObject, NSWindowDelegate {
         if !state.loading && !state.corrected.isEmpty {
             variants[state.mode] = Variant(corrected:state.corrected,diff:state.diff,rejected:state.rejected)
         }
-        quick = false; hud.hide(); watcher?.invalidate()
+        quick = false; hud.hide(); watcher?.invalidate(); watcher = nil
         client.cancel(); requestID = UUID(); let id = requestID
         state.mode = mode; state.automaticDepth = false; state.canUndo = false; state.loading = false
         if let saved = variants[mode] {
@@ -69,10 +69,11 @@ final class LunaCorrection: NSObject, NSWindowDelegate {
     }
     private var quick = false
     private var quickInvalidated = false
+    private var quickCancelled = false
     private var watcher:Timer?
     private var quickSelection:CFRange?
     func invalidateQuick() { if quick && state.loading { quickInvalidated = true } }
-    func showLast() { quick = false; watcher?.invalidate(); hud.hide(); present() }
+    func showLast() { quick = false; watcher?.invalidate(); watcher = nil; hud.hide(); present() }
     var window:NSWindow?
     var onVisibility:((Bool)->Void)?
     private struct Source { let focus:Focus; let value:String; let range:CFRange }
@@ -112,6 +113,7 @@ final class LunaCorrection: NSObject, NSWindowDelegate {
     }
     private func begin(_ text:String) {
         variants = [:]
+        quickCancelled = false
         state.automaticDepth = !quick && ProcessingDepth.suggestsStructure(text)
         state.mode = state.automaticDepth ? .structure : .errors
         client.cancel(); requestID = UUID()
@@ -119,7 +121,7 @@ final class LunaCorrection: NSObject, NSWindowDelegate {
         state.rejected = []; state.editsLocked = false; state.canReplace = source != nil
         state.original = text; state.corrected = ""; state.message = ""; state.loading = true
         state.canApply = false; state.canUndo = false; appliedValue = nil; appliedText = nil
-        watcher?.invalidate(); hud.hide()
+        watcher?.invalidate(); watcher = nil; hud.hide()
         if quick {
             window?.orderOut(nil); onVisibility?(false)
             hud.show("Исправляю…",focus:source?.focus,loading:true,button:"Отмена",duration:0) { [weak self] in self?.cancel() }
@@ -133,7 +135,7 @@ final class LunaCorrection: NSObject, NSWindowDelegate {
         client.correct(text,mode:mode,model:settings.value.lunaModel) { [weak self] result in
             guard let self, self.requestID == id else { return }
             self.state.loading = false
-            self.watcher?.invalidate()
+            self.watcher?.invalidate(); self.watcher = nil
             switch result {
             case .success(let corrected):
                 self.state.corrected = corrected
@@ -142,7 +144,7 @@ final class LunaCorrection: NSObject, NSWindowDelegate {
                     DispatchQueue.main.async { [weak self] in
                         guard let self, self.requestID == id else { return }
                         self.state.diff = diff
-                        if !diff.edits.isEmpty, !self.state.editsLocked { self.state.message = "Нажмите на подсветку, чтобы включить или отключить правку." }
+                        if !diff.edits.isEmpty, !self.state.editsLocked, !self.quickCancelled { self.state.message = "Нажмите на подсветку, чтобы включить или отключить правку." }
                     }
                 }
                 self.state.canApply = self.source != nil && corrected != self.state.original
@@ -155,8 +157,9 @@ final class LunaCorrection: NSObject, NSWindowDelegate {
                             source.focus.value == source.value {
                         self.apply(automatically:true)
                     } else {
+                        self.quickCancelled = true
                         self.state.message = "Текст или поле изменились. Автоматическая замена отменена."
-                        self.state.canApply = self.source.map { $0.focus.value == $0.value } ?? false
+                        self.state.canApply = self.source.map { $0.focus.value.map(self.normalize) == self.normalize($0.value) } ?? false
                         self.hud.show("Текст или поле изменились",focus:nil,symbol:"text.badge.checkmark",button:"Сравнить",duration:6) { [weak self] in self?.showLast() }
                     }
                 }
@@ -186,10 +189,10 @@ final class LunaCorrection: NSObject, NSWindowDelegate {
         onVisibility?(true); NSApp.activate(ignoringOtherApps:true); window?.makeKeyAndOrderFront(nil)
     }
     func windowWillClose(_ notification:Notification) {
-        client.cancel(); requestID = UUID(); state.loading = false; watcher?.invalidate(); hud.hide()
+        client.cancel(); requestID = UUID(); state.loading = false; watcher?.invalidate(); watcher = nil; hud.hide()
         DispatchQueue.main.async { [weak self] in self?.onVisibility?(false) }
     }
-    func cancel() { client.cancel(); requestID = UUID(); state.loading = false; watcher?.invalidate(); hud.hide() }
+    func cancel() { client.cancel(); requestID = UUID(); state.loading = false; watcher?.invalidate(); watcher = nil; hud.hide() }
     private func normalize(_ value:String) -> String { value.replacingOccurrences(of:"\u{00a0}",with:" ") }
     private func replace(expected:String,range:CFRange,text:String,activate:Bool = true,completion:@escaping(String?)->Void) {
         guard let source, let app = NSRunningApplication(processIdentifier:source.focus.pid) else { completion(nil); return }

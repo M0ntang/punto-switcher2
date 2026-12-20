@@ -386,7 +386,7 @@ struct SettingsView: View {
                 Button("Помощь") { showHelp = true }
                 Button("Диагностика…") { settings.showConversionDiagnostics = true }
                 Link("GitHub", destination: SupportPrompt.repository)
-                Button("Открыть папку настроек") { settings.flush(); NSWorkspace.shared.open(settings.folder) }
+                Button("Открыть папку настроек") { settings.flush(force: true); NSWorkspace.shared.open(settings.folder) }
             }
             Section("Обновления") {
                 if updates.isConfigured {

@@ -11,6 +11,21 @@ enum KeyboardStartBlocker: Equatable {
 }
 
 final class KeyboardEngine {
+    private final class WeakBox {
+        weak var value: KeyboardEngine?
+        init(_ value: KeyboardEngine) { self.value = value }
+    }
+    private static let tapOwnersLock = NSLock()
+    private static var tapOwners: [UnsafeMutableRawPointer: WeakBox] = [:]
+    private static let tapEventMask: CGEventMask = [
+        CGEventType.keyDown, .keyUp, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown,
+        .leftMouseUp, .rightMouseUp, .otherMouseUp, .leftMouseDragged, .rightMouseDragged,
+        .otherMouseDragged, .scrollWheel, .null
+    ].reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
+    private static let russianToPC: [Character: Character] = Dictionary(
+        uniqueKeysWithValues: zip(Array(LayoutConversion.russian), Array(LayoutConversion.russianPC))
+    )
+
     private let log = Logger(subsystem:"dev.rshagiev.PuntoNative",category:"Keyboard")
     let settings: Settings
     let access: TextAccess
@@ -68,9 +83,8 @@ final class KeyboardEngine {
     var shortcutRecorder = ShortcutRecorder()
     var appLayouts: [String: String] = [:]
     var lastApp = ""
-    var workspaceObserver: NSObjectProtocol?
-    var inputSourceObserver: NSObjectProtocol?
-    var enabledSourcesObserver: NSObjectProtocol?
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var distributedObservers: [NSObjectProtocol] = []
     var lastInputSource = ""
     var silentSourceChange: String?
     var capsState = CapsLockStateMachine()
@@ -78,6 +92,11 @@ final class KeyboardEngine {
     private let monotonicMs: () -> UInt64
     private let isCapsKeyPhysicallyDown: () -> Bool
     private var capsPreservesBufferUntilMs: UInt64 = 0
+    private var lastNativeCapsToggleMs: UInt64 = 0
+    private var lastCapsRemapRecoveryMs: UInt64 = 0
+    private var inputOperationStartedMs: UInt64 = 0
+    private var shouldBeRunning = false
+    private var wakeRecoveryWorkItem: DispatchWorkItem?
     private var maintenanceTick = 0
     private var settingsCancellable: AnyCancellable?
     var maintenance: Timer?
@@ -98,7 +117,10 @@ final class KeyboardEngine {
          access: TextAccess = TextAccess(), replayWait: DispatchTimeInterval = .milliseconds(250),
          capsRemapper: any CapsLockRemapping = CapsLockRemapper.shared,
          monotonicMs: @escaping () -> UInt64 = { DispatchTime.now().uptimeNanoseconds / 1_000_000 },
-         isCapsKeyPhysicallyDown: @escaping () -> Bool = { CGEventSource.keyState(.combinedSessionState, key: CGKeyCode(kVK_F18)) },
+         isCapsKeyPhysicallyDown: @escaping () -> Bool = {
+             CGEventSource.keyState(.hidSystemState, key: CGKeyCode(kVK_F18))
+                 || CGEventSource.keyState(.combinedSessionState, key: CGKeyCode(kVK_F18))
+         },
          captureReplayDestination: @escaping () -> (() -> Bool) = {
              let focus = Focus.current()
              return { focus?.stillFocused() == true }
@@ -116,14 +138,123 @@ final class KeyboardEngine {
         rules = AutoRules(dictionary: (try? String(contentsOf: root.appendingPathComponent("ps.dat.txt"), encoding: .utf8)) ?? "", triggers: (try? String(contentsOf: root.appendingPathComponent("triggers.dat.txt"), encoding: .utf8)) ?? "")
         lastApp = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
         lastInputSource = Layouts.currentID
-        inputSourceObserver = DistributedNotificationCenter.default().addObserver(forName: Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String), object:nil, queue:.main) { [weak self] _ in self?.inputSourceChanged() }
-        enabledSourcesObserver = DistributedNotificationCenter.default().addObserver(forName: Notification.Name(kTISNotifyEnabledKeyboardInputSourcesChanged as String), object:nil, queue:.main) { _ in Layouts.invalidateCache() }
-        workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] _ in self?.appChanged() }
+        let distCenter = DistributedNotificationCenter.default()
+        distributedObservers.append(distCenter.addObserver(forName: Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String), object: nil, queue: .main) { [weak self] _ in self?.inputSourceChanged() })
+        distributedObservers.append(distCenter.addObserver(forName: Notification.Name(kTISNotifyEnabledKeyboardInputSourcesChanged as String), object: nil, queue: .main) { [weak self] _ in
+            Layouts.invalidateCache()
+            self?.syncConfiguredLayoutsIfMissing()
+        })
+        distributedObservers.append(distCenter.addObserver(forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
+            self?.systemDidWakeOrUnlock()
+        })
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        workspaceObservers.append(wsCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] _ in self?.appChanged() })
+        workspaceObservers.append(wsCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in self?.systemWillSleepOrLock() })
+        workspaceObservers.append(wsCenter.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in self?.systemWillSleepOrLock() })
+        workspaceObservers.append(wsCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in self?.systemDidWakeOrUnlock() })
+        workspaceObservers.append(wsCenter.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in self?.systemDidWakeOrUnlock() })
+        workspaceObservers.append(wsCenter.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in self?.systemDidWakeOrUnlock() })
         settingsCancellable = settings.$value.map(\.capsLockConfig).removeDuplicates().sink { [weak self] config in
             self?.syncCapsRemap(config: config)
         }
     }
+    deinit {
+        maintenance?.invalidate()
+        diagnosticTimer?.invalidate()
+        replayTimeout?.cancel()
+        wakeRecoveryWorkItem?.cancel()
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        for observer in workspaceObservers { wsCenter.removeObserver(observer) }
+        let distCenter = DistributedNotificationCenter.default()
+        for observer in distributedObservers { distCenter.removeObserver(observer) }
+        teardownTap()
+    }
+    private func installTap() -> Bool {
+        guard let tap = createTap(mask: Self.tapEventMask) else { return false }
+        guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else {
+            CFMachPortInvalidate(tap)
+            return false
+        }
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+        guard CFMachPortIsValid(tap), CGEvent.tapIsEnabled(tap: tap) else {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            CFMachPortInvalidate(tap)
+            return false
+        }
+        let key = Unmanaged.passUnretained(tap).toOpaque()
+        Self.tapOwnersLock.lock()
+        Self.tapOwners[key] = WeakBox(self)
+        Self.tapOwnersLock.unlock()
+        CFMachPortSetInvalidationCallBack(tap) { port, _ in
+            guard let port else { return }
+            let key = Unmanaged.passUnretained(port).toOpaque()
+            KeyboardEngine.tapOwnersLock.lock()
+            let box = KeyboardEngine.tapOwners.removeValue(forKey: key)
+            KeyboardEngine.tapOwnersLock.unlock()
+            guard let engine = box?.value else { return }
+            DispatchQueue.main.async { [weak engine] in
+                engine?.handleTapInvalidated(port)
+            }
+        }
+        self.tap = tap
+        tapSource = source
+        return true
+    }
+    private func teardownTap() {
+        let oldTap = tap
+        let oldSource = tapSource
+        tap = nil
+        tapSource = nil
+        if let oldTap {
+            let key = Unmanaged.passUnretained(oldTap).toOpaque()
+            Self.tapOwnersLock.lock()
+            Self.tapOwners.removeValue(forKey: key)
+            Self.tapOwnersLock.unlock()
+        }
+        if let oldSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), oldSource, .commonModes) }
+        if let oldTap { CFMachPortInvalidate(oldTap) }
+    }
+    private func handleTapInvalidated(_ port: CFMachPort) {
+        guard tap === port, shouldBeRunning else { return }
+        tapDisableCount += 1
+        conversionDiagnostics.record(.keyboard, "tapInvalidated")
+        log.error("Event tap Mach port was invalidated by the system; recreating")
+        _ = recreateTap()
+    }
+    @discardableResult
+    func recreateTap() -> Bool {
+        guard shouldBeRunning else { return false }
+        if let revert = capsState.reset() {
+            switchToLayout(revert, silent: true, fromCaps: false)
+        }
+        capsPreservesBufferUntilMs = 0
+        resetAfterTapGap()
+        teardownTap()
+        if installTap() {
+            waitingForModifierRelease = currentModifierFlags().rawValue & Shortcut.mask != 0
+            settings.keyboardBlocker = nil
+            if !settings.running {
+                settings.running = true
+                settings.message = "Готов к работе"
+                onStatus?()
+            }
+            syncCapsRemap()
+            if settings.value.capsLockConfig.anyEnabled {
+                capsRemapper.reapplyIfEnabled(clearHardwareCapsLock: false)
+            }
+            DispatchQueue.main.async { [weak self] in self?.drainInput() }
+            return true
+        }
+        log.error("Failed to recreate event tap; will retry during maintenance")
+        if settings.running {
+            settings.running = false
+            onStatus?()
+        }
+        return false
+    }
     func start() {
+        syncConfiguredLayoutsIfMissing()
         guard tap == nil else { return }
         guard NSRunningApplication.runningApplications(withBundleIdentifier: "ru.yandex.desktop.PuntoSwitcher").isEmpty else {
             settings.keyboardBlocker = .originalPuntoRunning
@@ -134,29 +265,13 @@ final class KeyboardEngine {
             return
         }
 
-        let mask = [CGEventType.keyDown, .keyUp, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown,
-                    .leftMouseUp, .rightMouseUp, .otherMouseUp, .leftMouseDragged, .rightMouseDragged,
-                    .otherMouseDragged, .scrollWheel, .null].reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
-        guard let tap = createTap(mask: mask) else {
-            settings.keyboardBlocker = .eventTapUnavailable
-            return
-        }
-        guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else {
-            CFMachPortInvalidate(tap)
-            settings.keyboardBlocker = .eventTapUnavailable
-            return
-        }
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        CGEvent.tapEnable(tap: tap, enable: true)
-        guard CGEvent.tapIsEnabled(tap: tap) else {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-            CFMachPortInvalidate(tap)
+        shouldBeRunning = true
+        guard installTap() else {
+            shouldBeRunning = false
             settings.keyboardBlocker = .eventTapUnavailable
             return
         }
 
-        self.tap = tap
-        tapSource = source
         waitingForModifierRelease = currentModifierFlags().rawValue & Shortcut.mask != 0
         settings.keyboardBlocker = nil
         settings.running = true; settings.message = "Готов к работе"; onStatus?()
@@ -169,13 +284,17 @@ final class KeyboardEngine {
             }
         }
         maintenanceTick = 0
+        maintenance?.invalidate()
         maintenance = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             guard let self else { return }
             self.maintenanceTick &+= 1
+            self.verifyHealth()
             if self.maintenanceTick % 3 == 0 {
                 self.settings.flush()
             }
-            if let tap = self.tap, !CGEvent.tapIsEnabled(tap: tap) { self.recoverTap() }
+            if self.maintenanceTick % 6 == 0, self.tap != nil, self.settings.value.capsLockConfig.anyEnabled {
+                self.capsRemapper.verifyAndReapplyIfMissing()
+            }
         }
     }
     private func canTapKeys() -> Bool {
@@ -197,6 +316,8 @@ final class KeyboardEngine {
     }
 
     func stop() {
+        shouldBeRunning = false
+        wakeRecoveryWorkItem?.cancel(); wakeRecoveryWorkItem = nil
         feedback.hide(); pendingFeedback = nil
         lastManualRule = nil
         diagnosticTimer?.invalidate(); diagnosticTimer = nil
@@ -206,10 +327,61 @@ final class KeyboardEngine {
         }
         capsPreservesBufferUntilMs = 0
         capsRemapper.disableRemapSynchronously()
-        if let tapSource { CFRunLoopRemoveSource(CFRunLoopGetMain(),tapSource,.commonModes) }
-        if let tap { CFMachPortInvalidate(tap) }
-        tap = nil; tapSource = nil; resetAfterTapGap(); settings.running = false
+        teardownTap()
+        resetAfterTapGap(); settings.running = false; onStatus?()
         releaseDeferredInput()
+    }
+    func verifyHealth() {
+        if busy {
+            let now = monotonicMs()
+            if now >= inputOperationStartedMs && now - inputOperationStartedMs >= 5_000 {
+                log.error("Input operation stayed busy for over 5s; resetting engine state")
+                conversionDiagnostics.record(.keyboard, "operationTimeout")
+                resetAfterTapGap()
+                drainInput()
+            }
+        } else if pendingReplay == nil && !deferredEvents.isEmpty {
+            drainInput()
+        }
+        guard shouldBeRunning else { return }
+        if let tap = self.tap {
+            if !CFMachPortIsValid(tap) || !CGEvent.tapIsEnabled(tap: tap) {
+                recoverTap()
+            }
+        } else {
+            _ = recreateTap()
+        }
+    }
+    private func systemWillSleepOrLock() {
+        if let revert = capsState.reset() {
+            switchToLayout(revert, silent: true, fromCaps: false)
+        }
+        capsPreservesBufferUntilMs = 0
+        resetAfterTapGap()
+    }
+    private func systemDidWakeOrUnlock() {
+        Layouts.invalidateCache()
+        lastInputSource = Layouts.currentID
+        wakeRecoveryWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.wakeRecoveryWorkItem = nil
+            if self.shouldBeRunning {
+                _ = self.recreateTap()
+            } else if self.tap != nil, self.settings.value.capsLockConfig.anyEnabled {
+                self.capsRemapper.reapplyIfEnabled(clearHardwareCapsLock: false)
+            }
+        }
+        wakeRecoveryWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: item)
+    }
+    private func syncConfiguredLayoutsIfMissing() {
+        if let fallback = Layouts.fallbackID(for: settings.value.english, isRussian: false) {
+            settings.value.english = fallback
+        }
+        if let fallback = Layouts.fallbackID(for: settings.value.russian, isRussian: true) {
+            settings.value.russian = fallback
+        }
     }
     func syncCapsRemap(config: CapsLockConfig? = nil) {
         let activeConfig = config ?? settings.value.capsLockConfig
@@ -263,8 +435,25 @@ final class KeyboardEngine {
         }
         capsPreservesBufferUntilMs = 0
         resetAfterTapGap()
-        if let tap { CGEvent.tapEnable(tap:tap,enable:true) }
+        if let tap, CFMachPortIsValid(tap) {
+            CGEvent.tapEnable(tap: tap, enable: true)
+            if CGEvent.tapIsEnabled(tap: tap) {
+                syncCapsRemap()
+                if settings.value.capsLockConfig.anyEnabled {
+                    capsRemapper.reapplyIfEnabled(clearHardwareCapsLock: false)
+                }
+                DispatchQueue.main.async { [weak self] in self?.drainInput() }
+                return
+            }
+        }
+        if shouldBeRunning {
+            _ = recreateTap()
+            return
+        }
         syncCapsRemap()
+        if settings.value.capsLockConfig.anyEnabled {
+            capsRemapper.reapplyIfEnabled(clearHardwareCapsLock: false)
+        }
         DispatchQueue.main.async { [weak self] in self?.drainInput() }
     }
     func appChanged() {
@@ -308,7 +497,11 @@ final class KeyboardEngine {
         let names = ["ru":"ru", "en":"en", "selection":"replace", "auto":"switch", "undo":"reverse", "keystroke": Layouts.currentID == settings.value.russian ? "typerus" : "typeeng", "misprint":"misprint"]
         let name = names[event] ?? event
         if soundCache[name] == nil, let url = Bundle.main.url(forResource:name,withExtension:"wav") { soundCache[name] = NSSound(contentsOf:url,byReference:true) }
-        soundCache[name]?.play()
+        if let s = soundCache[name] {
+            s.stop()
+            s.currentTime = 0
+            s.play()
+        }
     }
     func switchLayout(silent: Bool = false) {
         let target = Layouts.currentID == settings.value.english ? settings.value.russian : settings.value.english
@@ -336,6 +529,7 @@ final class KeyboardEngine {
         guard !busy else { return nil }
         operationCounter &+= 1
         inputOperation = operationCounter
+        inputOperationStartedMs = monotonicMs()
         return operationCounter
     }
     @discardableResult
@@ -395,8 +589,16 @@ final class KeyboardEngine {
         for entry in pending {
             switch entry.event.type {
             case .keyUp:
+                if UInt16(entry.event.getIntegerValueField(.keyboardEventKeycode)) == UInt16(kVK_F18),
+                   settings.value.capsLockConfig.anyEnabled {
+                    continue
+                }
                 guard handleKeyUp(entry.event) != nil else { continue }
             case .keyDown:
+                if UInt16(entry.event.getIntegerValueField(.keyboardEventKeycode)) == UInt16(kVK_F18),
+                   settings.value.capsLockConfig.anyEnabled {
+                    continue
+                }
                 if entry.event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
                     suppressedKeys.remove(UInt16(entry.event.getIntegerValueField(.keyboardEventKeycode)))
                 }
@@ -533,6 +735,7 @@ final class KeyboardEngine {
                 discardDeferredInput()
                 return nil
             }
+            guard !deferredEvents.isEmpty else { return nil }
             let next = deferredEvents.removeFirst()
             if deferredEvents.isEmpty { replayDestinationMatches = nil }
             defer { DispatchQueue.main.async { [weak self] in self?.drainInput() } }
@@ -551,15 +754,19 @@ final class KeyboardEngine {
         if !replayed, type == .flagsChanged, waitingForModifierRelease || IsSecureEventInputEnabled() {
             ignoreModifierGesture = true
             waitingForModifierRelease = event.flags.rawValue & Shortcut.mask != 0
+        } else if !replayed, type != .flagsChanged, waitingForModifierRelease, event.flags.rawValue & Shortcut.mask == 0 {
+            waitingForModifierRelease = false
         }
         if (type == .keyDown || type == .keyUp),
            UInt16(event.getIntegerValueField(.keyboardEventKeycode)) == UInt16(kVK_F18),
-           settings.value.capsLockConfig.anyEnabled {
+           settings.value.capsLockConfig.anyEnabled,
+           !(busy && !capsState.isPressed) {
             if settings.recording != nil { return nil }
             let cfg = settings.value.capsLockConfig
             if type == .keyDown {
                 if busy { return nil }
-                if event.getIntegerValueField(.keyboardEventAutorepeat) == 0 && capsState.isPressed {
+                let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+                if !isRepeat && capsState.isPressed {
                     _ = capsState.onCapsUp(nowMs: monotonicMs(), config: cfg)
                 }
                 let isShift = event.flags.contains(.maskShift)
@@ -576,11 +783,13 @@ final class KeyboardEngine {
                     isCmd: isCmd,
                     currentLayout: current,
                     alternateLayout: alternate,
-                    config: cfg
+                    config: cfg,
+                    isRepeat: isRepeat
                 )
                 chord.reset()
                 if act.resetBuffer { reset() }
                 if act.toggleNativeCapsLock {
+                    lastNativeCapsToggleMs = monotonicMs()
                     DispatchQueue.global(qos: .userInteractive).async { [capsRemapper] in
                         capsRemapper.toggleHardwareCapsLock()
                     }
@@ -602,6 +811,9 @@ final class KeyboardEngine {
                 }
                 return act.suppressKey ? nil : event
             }
+        }
+        if busy && (type == .keyDown || type == .keyUp) && UInt16(event.getIntegerValueField(.keyboardEventKeycode)) == UInt16(kVK_F18) && settings.value.capsLockConfig.anyEnabled && type == .keyDown && event.getIntegerValueField(.keyboardEventAutorepeat) != 0 {
+            return nil
         }
         if busy || (!replayed && (pendingReplay != nil || !deferredEvents.isEmpty)) {
             if let copy = event.copy() {
@@ -644,6 +856,21 @@ final class KeyboardEngine {
         }
         if type == .flagsChanged {
             reconcileStuckCapsLockIfNeeded()
+            if key == UInt16(kVK_CapsLock), settings.value.capsLockConfig.anyEnabled {
+                let now = monotonicMs()
+                if lastNativeCapsToggleMs == 0 || now < lastNativeCapsToggleMs || now - lastNativeCapsToggleMs > 600 {
+                    if lastCapsRemapRecoveryMs == 0 || now < lastCapsRemapRecoveryMs || now - lastCapsRemapRecoveryMs >= 1500 {
+                        lastCapsRemapRecoveryMs = now
+                        log.warning("Detected unmapped Caps Lock key; reapplying HID remap")
+                        conversionDiagnostics.record(.keyboard, "capsRemapRecovered")
+                        capsRemapper.reapplyIfEnabled(clearHardwareCapsLock: true)
+                        if settings.value.capsLockConfig.tapSwitch, !busy, !excluded(manual: true), !IsSecureEventInputEnabled() {
+                            switchLayout()
+                        }
+                    }
+                }
+                return event
+            }
             if capsState.isPressed {
                 if (key == UInt16(kVK_Shift) || key == UInt16(kVK_RightShift)) && event.flags.contains(.maskShift) {
                     capsState.onShiftDownWhileHeld()
@@ -869,8 +1096,7 @@ final class KeyboardEngine {
     }
     func normalize(_ word: String, source: String? = nil) -> String {
         guard (source ?? ownerSource) == settings.value.russian, settings.value.russian == "com.apple.keylayout.Russian" else { return word }
-        let pairs = Dictionary(uniqueKeysWithValues: zip(Array(LayoutConversion.russian),Array(LayoutConversion.russianPC)))
-        return String(word.map { pairs[$0] ?? $0 })
+        return String(word.map { Self.russianToPC[$0] ?? $0 })
     }
     func convert(_ word: String) -> String { LayoutConversion.convert(word,toRussian:ownerSource == settings.value.english,pc:settings.value.russian.contains("Win")) }
     var currentMode: AppMode {
@@ -979,12 +1205,14 @@ final class KeyboardEngine {
             let after = LayoutConversion.convert(extracted.word, toRussian: toRussian, pc: pc)
             let targetSource = toRussian ? settings.value.russian : settings.value.english
             let originSource = toRussian ? settings.value.english : settings.value.russian
+            let previousOwnerSource = ownerSource
             ownerSource = originSource
             let rule = manualLearningRule(before: extracted.word, after: after)
             if performTyped(before: extracted.word, after: after, suffix: extracted.trailingSpace,
                             appendKey: nil, focus: focus, purpose: .manual(rule), targetSource: targetSource) {
                 return
             }
+            ownerSource = previousOwnerSource
         }
         // Clicks / navigation invalidate the physical buffer, so a pointer selection
         // in an opaque renderer must use the original's clipboard acquisition path.

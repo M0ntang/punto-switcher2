@@ -35,10 +35,15 @@ struct Focus {
     let element: AXUIElement?
     let window: AXUIElement?
     let appID: String
-    private static var enabledApps: Set<pid_t> = []
+    private struct AppProcessKey: Hashable {
+        let pid: pid_t
+        let launchTime: TimeInterval
+    }
+    private static var enabledApps: Set<AppProcessKey> = []
     private static let spotlightAppIDs: Set<String> = ["com.apple.Spotlight", "com.apple.campo"]
-    private static func focusedSpotlight() -> NSRunningApplication? {
+    private static func focusedSpotlight(timeout: Float) -> NSRunningApplication? {
         let system = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(system, timeout)
         var raw: CFTypeRef?
         var pid: pid_t = 0
         guard AXUIElementCopyAttributeValue(system, kAXFocusedApplicationAttribute as CFString, &raw) == .success,
@@ -50,12 +55,19 @@ struct Focus {
     }
     static func current(preferSpotlight: Bool = false, timeout: Float? = nil) -> Focus? {
         // The Spotlight overlay can receive keys while the previous app stays frontmost.
-        let spotlight = preferSpotlight ? focusedSpotlight() : nil
+        let spotlight = preferSpotlight ? focusedSpotlight(timeout: timeout ?? 0.015) : nil
         guard let app = spotlight ?? NSWorkspace.shared.frontmostApplication else { return nil }
         let resolvedTimeout: Float = timeout ?? (spotlight == nil ? 0.015 : 0.025)
         let root = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(root, resolvedTimeout)
-        if enabledApps.insert(app.processIdentifier).inserted {
+        if enabledApps.count > 64 {
+            enabledApps = enabledApps.filter { key in
+                guard let running = NSRunningApplication(processIdentifier: key.pid) else { return false }
+                return !running.isTerminated
+            }
+        }
+        let processKey = AppProcessKey(pid: app.processIdentifier, launchTime: app.launchDate?.timeIntervalSinceReferenceDate ?? 0)
+        if enabledApps.insert(processKey).inserted {
             // Electron exposes its renderer's native accessibility tree on request.
             _ = AXUIElementSetAttributeValue(root, "AXManualAccessibility" as CFString, kCFBooleanTrue)
         }

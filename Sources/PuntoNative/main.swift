@@ -98,6 +98,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     func applicationDidBecomeActive(_ notification: Notification) {
         if settings.keyboardBlocker != nil, window?.isVisible == true { engine.start() }
+        engine.verifyHealth()
     }
 
     private func updateStatus() {
@@ -178,6 +179,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     func menuWillOpen(_ menu: NSMenu) {
         guard menu === statusMenu else { return }
+        engine.verifyHealth()
         isStatusMenuOpen = true
         support.closePopover()
         updateSupportMenuItem()

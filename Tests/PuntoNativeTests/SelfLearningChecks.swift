@@ -4,9 +4,13 @@ import PuntoCore
 
 private final class MockCapsLockRemapper: CapsLockRemapping {
     var enabledCalls: [Bool] = []
+    var reapplyCalls: [Bool] = []
+    var verifyCalls = 0
     var disabledSyncCount = 0
     var toggledCount = 0
     func setRemapEnabled(_ enabled: Bool) { enabledCalls.append(enabled) }
+    func reapplyIfEnabled(clearHardwareCapsLock: Bool) { reapplyCalls.append(clearHardwareCapsLock) }
+    func verifyAndReapplyIfMissing() { verifyCalls += 1 }
     func disableRemapSynchronously() { disabledSyncCount += 1 }
     func toggleHardwareCapsLock() { toggledCount += 1 }
 }
@@ -44,6 +48,10 @@ struct SelfLearningChecks {
             try checks.testRememberedManualCorrectionBecomesAnExactRule()
             try checks.testConversionDiagnosticsAreOptInAndExportInOrder()
             try checks.testCapsLockStuckKeyRecoveryAndDoubleTapPreservesBuffer()
+            try checks.testCapsLockRemapperNeedsReapplyParsing()
+            try checks.testRecoverTapAndRawCapsLockTriggerRemapReapply()
+            try checks.testStuckOperationWatchdogAndStaleModifierRelease()
+            try checks.testSettingsFlushOnlyWritesWhenDirty()
             print("PASS: modifier chords, event tap recovery, Secure Input, self-learning, Caps Lock recovery and diagnostic export")
         } catch {
             FileHandle.standardError.write(Data("\(error)\n".utf8))
@@ -552,6 +560,194 @@ struct SelfLearningChecks {
         nowMs += 50
         _ = engine.handle(.keyUp, f18Up)
         try check(!engine.capsState.isPressed)
+    }
+
+    func testCapsLockRemapperNeedsReapplyParsing() throws {
+        let mappedSingle = """
+        RegistryID  Key                   Value
+        100000b4f   UserKeyMapping   (
+                {
+                HIDKeyboardModifierMappingDst = 30064771181;
+                HIDKeyboardModifierMappingSrc = 30064771129;
+            }
+        )
+        """
+        try check(!CapsLockRemapper.keyboardMappingNeedsReapply(from: mappedSingle))
+
+        let nullSingle = """
+        RegistryID  Key                   Value
+        100000b4f   UserKeyMapping   (null)
+        """
+        try check(CapsLockRemapper.keyboardMappingNeedsReapply(from: nullSingle))
+
+        let twoWithSecondNull = """
+        RegistryID  Key                   Value
+        100000b4f   UserKeyMapping   (
+                {
+                HIDKeyboardModifierMappingDst = 30064771181;
+                HIDKeyboardModifierMappingSrc = 30064771129;
+            }
+        )
+        100000c10   UserKeyMapping   (null)
+        """
+        try check(CapsLockRemapper.keyboardMappingNeedsReapply(from: twoWithSecondNull))
+
+        let unrelatedMapping = """
+        RegistryID  Key                   Value
+        100000b4f   UserKeyMapping   (
+                {
+                HIDKeyboardModifierMappingDst = 30064771130;
+                HIDKeyboardModifierMappingSrc = 30064771129;
+            }
+        )
+        """
+        try check(CapsLockRemapper.keyboardMappingNeedsReapply(from: unrelatedMapping))
+        try check(CapsLockRemapper.keyboardMappingNeedsReapply(from: ""))
+    }
+
+    func testRecoverTapAndRawCapsLockTriggerRemapReapply() throws {
+        var nowMs: UInt64 = 10_000
+        let remapper = MockCapsLockRemapper()
+        let folder = self.folder.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        var preferences = Preferences()
+        preferences.automatic = true
+        try JSONEncoder().encode(preferences).write(to: folder.appendingPathComponent("settings.json"))
+        let engine = KeyboardEngine(
+            settings: Settings(folder: folder),
+            resources: resources,
+            capsRemapper: remapper,
+            monotonicMs: { nowMs },
+            isCapsKeyPhysicallyDown: { false }
+        )
+
+        guard let rawCaps = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_CapsLock), keyDown: true),
+              let f18Cmd = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_F18), keyDown: true),
+              let dummy = CGEvent(source: nil) else {
+            throw CheckFailure(line: #line)
+        }
+        rawCaps.type = .flagsChanged
+        f18Cmd.flags = [.maskCommand]
+
+        // 1. tapDisabledByTimeout triggers reapplyIfEnabled(clearHardwareCapsLock: false)
+        _ = engine.handle(.tapDisabledByTimeout, dummy)
+        try check(remapper.reapplyCalls == [false])
+
+        // 2. Raw kVK_CapsLock flagsChanged triggers reapplyIfEnabled(clearHardwareCapsLock: true)
+        _ = engine.handle(.flagsChanged, rawCaps)
+        try check(remapper.reapplyCalls == [false, true])
+
+        // 3. Rate limit suppresses immediate duplicate raw kVK_CapsLock within 1500ms
+        nowMs += 500
+        _ = engine.handle(.flagsChanged, rawCaps)
+        try check(remapper.reapplyCalls == [false, true])
+
+        // 4. After 1500ms, raw kVK_CapsLock triggers reapply again
+        nowMs += 1100
+        _ = engine.handle(.flagsChanged, rawCaps)
+        try check(remapper.reapplyCalls == [false, true, true])
+
+        // 5. Cmd+CapsLock followed immediately by raw kVK_CapsLock within 600ms does NOT falsely trigger reapply
+        nowMs += 2000
+        _ = engine.handle(.keyDown, f18Cmd)
+        nowMs += 100
+        _ = engine.handle(.flagsChanged, rawCaps)
+        try check(remapper.reapplyCalls == [false, true, true])
+
+        // 6. After 600ms past Cmd+CapsLock toggle, raw kVK_CapsLock triggers reapply again
+        nowMs += 600
+        _ = engine.handle(.flagsChanged, rawCaps)
+        try check(remapper.reapplyCalls == [false, true, true, true])
+    }
+
+    func testStuckOperationWatchdogAndStaleModifierRelease() throws {
+        var nowMs: UInt64 = 1000
+        var posted: [CGEvent] = []
+        let engine = KeyboardEngine(
+            settings: Settings(folder: self.folder.appendingPathComponent(UUID().uuidString)),
+            resources: resources,
+            currentModifierFlags: { [.maskCommand, .maskAlternate, .maskShift] },
+            access: TextAccess { posted.append($0) },
+            monotonicMs: { nowMs },
+            isCapsKeyPhysicallyDown: { false },
+            captureReplayDestination: { { false } }
+        )
+        engine.settings.value.automatic = true
+        engine.settings.value.shortcuts[1] = Shortcut()
+        engine.settings.value.shortcuts[0] = Shortcut(modifiers: Shortcut.command | Shortcut.option | Shortcut.shift)
+
+        // 1. Stuck input operation > 5000ms is cleared by verifyHealth() and queued input is drained
+        guard let op = engine.beginInputOperation(),
+              let keyA = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_ANSI_A), keyDown: true) else {
+            throw CheckFailure(line: #line)
+        }
+        try check(engine.busy)
+        try check(engine.handle(.keyDown, keyA) == nil)
+        try check(engine.deferredEvents.count == 1)
+        nowMs += 4_999
+        engine.verifyHealth()
+        try check(engine.busy)
+        nowMs += 2
+        engine.verifyHealth()
+        try check(!engine.busy)
+        try check(!engine.endInputOperation(op))
+        try check(engine.pendingReplay != nil || engine.deferredEvents.isEmpty)
+
+        // 2. Non-modifier keyDown with 0 modifiers clears stale waitingForModifierRelease
+        let engine2 = KeyboardEngine(
+            settings: Settings(folder: self.folder.appendingPathComponent(UUID().uuidString)),
+            resources: resources,
+            currentModifierFlags: { [.maskCommand, .maskAlternate, .maskShift] },
+            monotonicMs: { nowMs },
+            isCapsKeyPhysicallyDown: { false }
+        )
+        engine2.settings.value.automatic = true
+        engine2.settings.value.shortcuts[1] = Shortcut()
+        engine2.settings.value.shortcuts[0] = Shortcut(modifiers: Shortcut.command | Shortcut.option | Shortcut.shift)
+        guard let events = ConversionChord.events(source: nil),
+              let letterB = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_ANSI_B), keyDown: true) else {
+            throw CheckFailure(line: #line)
+        }
+        // Trigger resyncModifiers while currentModifierFlags reports held modifiers
+        _ = engine2.handle(.tapDisabledByTimeout, letterB)
+        // Next normal keyDown arrives with empty flags, clearing waitingForModifierRelease
+        letterB.flags = []
+        _ = engine2.handle(.keyDown, letterB)
+        // Now the modifier chord should fire immediately on final release
+        for event in events {
+            _ = engine2.handle(event.type, event)
+        }
+        try check(!engine2.settings.value.automatic)
+    }
+
+    func testSettingsFlushOnlyWritesWhenDirty() throws {
+        let dir = self.folder.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        let settingsFile = dir.appendingPathComponent("settings.json")
+        let settings = Settings(folder: dir)
+
+        // Fresh unmutated Settings should not write on plain flush()
+        settings.flush()
+        try check(!FileManager.default.fileExists(atPath: settingsFile.path))
+
+        // force: true writes even when not dirty
+        settings.flush(force: true)
+        try check(FileManager.default.fileExists(atPath: settingsFile.path))
+
+        // Removing the file and calling plain flush() does not rewrite when clean
+        try FileManager.default.removeItem(at: settingsFile)
+        settings.flush()
+        try check(!FileManager.default.fileExists(atPath: settingsFile.path))
+
+        // Mutating value marks dirty and plain flush() writes it
+        settings.value.automatic.toggle()
+        settings.flush()
+        try check(FileManager.default.fileExists(atPath: settingsFile.path))
+
+        // Subsequent clean flush() does not rewrite
+        try FileManager.default.removeItem(at: settingsFile)
+        settings.flush()
+        try check(!FileManager.default.fileExists(atPath: settingsFile.path))
     }
 
     private func makeEngine(learning: Bool, showPrompt: Bool,
